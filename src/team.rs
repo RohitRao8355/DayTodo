@@ -7,6 +7,7 @@ use crate::reminders::describe;
 use crate::style;
 use crate::view::{dot, tick};
 use chrono::{Datelike, NaiveDate};
+use iced::widget::markdown;
 use iced::widget::{
     Column, Row, button, column, container, mouse_area, responsive, row, scrollable, space, text,
 };
@@ -71,7 +72,15 @@ impl App {
 
         row![
             column![
-                self.team_summary(),
+                row![
+                    container(self.team_summary()).width(Fill),
+                    button(text("Weekly report").size(13))
+                        .padding([5, 10])
+                        .style(style::quiet)
+                        .on_press(Message::Report),
+                ]
+                .spacing(8)
+                .align_y(Center),
                 scrollable(roster).style(style::scroll).height(Fill),
                 self.gitlab_status(),
             ]
@@ -668,6 +677,9 @@ impl App {
             column![
                 row![
                     text(&member.name).size(22).font(style::BOLD).width(Fill),
+                    button(text("1:1 agenda").size(13))
+                        .style(style::quiet)
+                        .on_press(Message::Agenda(member.id)),
                     button(text("Edit").size(13))
                         .style(style::quiet)
                         .on_press(Message::EditMember(member.id)),
@@ -795,7 +807,7 @@ impl App {
         )
     }
 
-    fn note_card<'a>(&self, note: &'a Note) -> El<'a> {
+    fn note_card<'a>(&'a self, note: &'a Note) -> El<'a> {
         let date = if note.date.year() == self.today.year() {
             note.date.format("%a %-d %b")
         } else {
@@ -804,12 +816,23 @@ impl App {
         card(
             column![
                 text(date.to_string()).size(12).color(style::c().muted),
-                text(&note.text).size(14)
+                self.note_text(note)
             ]
             .spacing(5),
             false,
             Message::EditNote(note.id),
         )
+    }
+
+    /// The note's Markdown, formatted.
+    fn note_text<'a>(&'a self, note: &'a Note) -> El<'a> {
+        let Some(items) = self.note_text.get(&note.id) else {
+            return text(&note.text).size(14).into();
+        };
+        let mut look = markdown::Style::from(&style::theme(self.look));
+        look.font = style::FONT;
+        look.link_color = style::c().event;
+        markdown::view(items, markdown::Settings::with_text_size(14, look)).map(Message::OpenLink)
     }
 
     /// The mentor's own action items for the day view, if there are any.

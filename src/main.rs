@@ -9,6 +9,7 @@ mod model;
 mod paths;
 mod quick;
 mod reminders;
+mod report;
 mod search;
 mod settings;
 mod style;

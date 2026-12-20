@@ -410,13 +410,13 @@ fn notes_are_kept_per_developer_newest_first() {
     }
     app.reload();
     assert_eq!(app.notes[0], note);
+    // Note text is drawn as Markdown, which tests cannot search.
     ui(&mut app, |ui| {
-        assert!(ui.find("Talk on 2026-12-08").is_ok());
-        assert!(ui.find("Talk on 2026-12-01").is_err(), "folded away");
+        assert!(ui.find("Show 1 earlier").is_ok(), "folded away")
     });
     let _ = app.update(Message::ShowNotes(true));
     ui(&mut app, |ui| {
-        assert!(ui.find("Talk on 2026-12-01").is_ok())
+        assert!(ui.find("Show only the latest notes").is_ok())
     });
 
     let _ = app.update(Message::EditNote(note.id));
@@ -453,6 +453,7 @@ fn my_action_items_show_in_the_day_view() {
                 due: d(due),
                 done,
                 alarm: Alarm::default(),
+                finished: None,
             })
             .unwrap();
     }
@@ -506,6 +507,7 @@ fn current_work_prefers_what_is_under_way() {
                 first_due: d(due),
                 blocker: None,
                 alarm: Alarm::default(),
+                finished: None,
             })
             .unwrap();
     }
@@ -955,6 +957,198 @@ fn a_notification_can_be_snoozed_or_opened() {
 }
 
 #[test]
+fn a_task_dropped_on_the_schedule_is_planned_for_that_time() {
+    let mut app = empty();
+    app.mode = Mode::Day;
+    add(&mut app, "Write the plan", "2026-12-19", |_| ());
+    add(&mut app, "Lunch", "2026-12-20", |_| ());
+    let mut five = Point::ORIGIN;
+    ui(&mut app, |ui| {
+        let label = ui.find("05:00").unwrap().bounds();
+        // The hour starts at its line, just above the label.
+        five = Point::new(label.center_x(), label.y - 5.0);
+    });
+    drag(
+        &mut app,
+        "Lunch",
+        five + iced::Vector::new(0.0, HOUR * 0.5 + 2.0),
+    );
+    assert_eq!(app.drag.as_ref().unwrap().time, parse_time("05:30"));
+    ui(&mut app, |ui| {
+        assert!(ui.find("05:30").is_ok(), "where it will go")
+    });
+    let _ = app.update(Message::Released);
+    let lunch = find(&app, "Lunch");
+    assert_eq!(
+        (lunch.date, lunch.alarm.time),
+        (app.today, parse_time("05:30"))
+    );
+
+    // A late task moves to today as well, and leaving the hours drops only the time.
+    let late = find(&app, "Write the plan").id;
+    let _ = app.update(Message::Press(late));
+    let _ = app.update(Message::PointerMoved(Point::ORIGIN));
+    let _ = app.update(Message::PointerMoved(Point::new(50.0, 50.0)));
+    let _ = app.update(Message::DragAt(app.today, HOUR * 30.0));
+    assert_eq!(app.drag.as_ref().unwrap().time, parse_time("23:45"));
+    let _ = app.update(Message::DragAt(app.today, HOUR * 9.0 + 20.0));
+    let _ = app.update(Message::Released);
+    let plan = find(&app, "Write the plan");
+    assert_eq!(
+        (plan.date, plan.alarm.time),
+        (app.today, parse_time("09:15"))
+    );
+
+    let _ = app.update(Message::Press(late));
+    let _ = app.update(Message::PointerMoved(Point::ORIGIN));
+    let _ = app.update(Message::PointerMoved(Point::new(50.0, 50.0)));
+    let _ = app.update(Message::DragAt(app.today, HOUR * 11.0));
+    let _ = app.update(Message::LeaveHours);
+    let _ = app.update(Message::Released);
+    assert_eq!(find(&app, "Write the plan").alarm.time, parse_time("09:15"));
+
+    // Its block can be clicked open like any card.
+    click(&mut app, "Lunch");
+    let _ = app.update(Message::Released);
+    assert_eq!(app.editor.as_ref().unwrap().title, "Lunch");
+}
+
+#[test]
+fn an_agenda_and_a_weekly_report_can_be_copied() {
+    let (mut app, maya) = with_member("Maya");
+    add_member(&mut app, "Ravi");
+    let work = |app: &mut App, member, title: &str, status, due: &str| {
+        let _ = app.update(Message::NewFor(Kind::Work, member));
+        let _ = app.update(Message::Title(title.into()));
+        let _ = app.update(Message::Date(d(due)));
+        let _ = app.update(Message::Status(status));
+        let _ = app.update(Message::Save);
+        app.work.iter().find(|w| w.title == title).unwrap().id
+    };
+    let page = work(
+        &mut app,
+        maya,
+        "Cart page",
+        Status::InProgress,
+        "2026-12-18",
+    );
+    work(&mut app, maya, "Search box", Status::Testing, "2026-12-23");
+    let api = work(&mut app, maya, "Cart API", Status::InProgress, "2026-12-22");
+    let _ = app.update(Message::EditWork(api));
+    let _ = app.update(Message::Blocker("waiting for keys".into()));
+    let _ = app.update(Message::Save);
+    let _ = app.update(Message::SetStatus(page, Status::Done));
+    assert_eq!(find_work(&app, "Cart page").finished, Some(app.today));
+    // An old one, done before this week.
+    let old = work(&mut app, maya, "Login", Status::InProgress, "2026-12-01");
+    let mut login = find_work(&app, "Login");
+    login.status = Status::Done;
+    login.finished = Some(d("2026-12-02"));
+    app.db.save_work(&login).unwrap();
+    let _ = app.update(Message::NewFor(Kind::Action, maya));
+    let _ = app.update(Message::Title("Read the docs".into()));
+    let _ = app.update(Message::Date(d("2026-12-22")));
+    let _ = app.update(Message::Save);
+    app.db
+        .save_note(&Note {
+            id: 0,
+            member: maya,
+            date: d("2026-12-01"),
+            text: "Slow reviews.".into(),
+        })
+        .unwrap();
+    app.reload();
+
+    let agenda = app.agenda(maya);
+    for line in [
+        "1:1 with Maya, Sun 20 Dec",
+        "To follow up\n- Maya: Read the docs. Due Tue 22 Dec.",
+        "- Cart API: Blocked since today, waiting for keys.",
+        "- Search box: Testing. Due Wed 23 Dec.",
+        "Done since the last 1:1 on Tue 1 Dec\n- Login\n- Cart page\n",
+        "Notes from Tue 1 Dec\nSlow reviews.",
+    ] {
+        assert!(agenda.contains(line), "{line:?} in\n{agenda}");
+    }
+    let report = app.report();
+    for line in [
+        "Team report, Mon 14 Dec to Sun 20 Dec",
+        "## Maya\nDone\n- Cart page\n\nBlocked\n- Cart API",
+        "In progress\n- Search box",
+    ] {
+        assert!(report.contains(line), "{line:?} in\n{report}");
+    }
+    assert!(
+        !report.contains("Login") && !report.contains("Ravi"),
+        "{report}"
+    );
+
+    // Undone, it is no longer finished.
+    let _ = app.update(Message::SetStatus(old, Status::InProgress));
+    assert_eq!(find_work(&app, "Login").finished, None);
+
+    click(&mut app, "Weekly report");
+    assert!(
+        app.sheet
+            .as_ref()
+            .unwrap()
+            .text
+            .text()
+            .starts_with("Team report")
+    );
+    click(&mut app, "Copy");
+    ui(&mut app, |ui| assert!(ui.find("Copied").is_ok()));
+    let _ = app.update(Message::Escape);
+    assert!(app.sheet.is_none());
+    app.member = Some(maya);
+    click(&mut app, "1:1 agenda");
+    assert_eq!(app.sheet.as_ref().unwrap().title, "1:1 agenda for Maya");
+}
+
+fn find_work(app: &App, title: &str) -> Work {
+    app.work.iter().find(|w| w.title == title).unwrap().clone()
+}
+
+#[test]
+fn notes_can_be_formatted() {
+    use text_editor::{Action, Content, Edit, Motion};
+    let typed = |content: &mut Content, text: &str| {
+        let paste = Edit::Paste(std::sync::Arc::new(text.to_owned()));
+        content.perform(Action::Edit(paste));
+    };
+    let mut content = Content::new();
+    Format::Bold.apply(&mut content);
+    typed(&mut content, "Ready");
+    content.perform(Action::Move(Motion::DocumentEnd));
+    typed(&mut content, " for review\nslow builds");
+    Format::List.apply(&mut content);
+    typed(&mut content, "\nTopics");
+    Format::Heading.apply(&mut content);
+    content.perform(Action::Move(Motion::DocumentStart));
+    content.perform(Action::Select(Motion::End));
+    Format::Italic.apply(&mut content);
+    assert_eq!(
+        content.text(),
+        "***Ready** for review*\n- slow builds\n## Topics"
+    );
+
+    let (mut app, member) = with_member("Maya");
+    let _ = app.update(Message::NewFor(Kind::Note, member));
+    let _ = app.update(Message::NoteText(Action::Edit(Edit::Paste(
+        std::sync::Arc::new("**Ready** to lead".into()),
+    ))));
+    click(&mut app, "Bold");
+    let _ = app.update(Message::Save);
+    assert_eq!(app.notes[0].text, "**Ready** to lead****");
+    // A paragraph, not a list or heading, so it reads as formatted text.
+    let items = &app.note_text[&app.notes[0].id];
+    assert!(matches!(
+        items[..],
+        [iced::widget::markdown::Item::Paragraph(_)]
+    ));
+}
+
+#[test]
 fn repeating_events_remind_for_each_day_even_across_midnight() {
     let mut app = empty();
     let _ = app.update(Message::New(Kind::Event, app.today));
@@ -1332,6 +1526,10 @@ fn shots() {
     ));
     shot(&app, "search");
     let _ = app.update(Message::CloseSearch);
+    let _ = app.update(Message::Report);
+    shot(&app, "report");
+    let _ = app.update(Message::CloseSheet);
+    let _ = app.update(Message::CloseSearch);
     let _ = app.update(Message::New(Kind::Event, app.today));
     let _ = app.update(Message::Save);
     shot(&app, "event");
@@ -1397,6 +1595,7 @@ fn shots() {
                 first_due: d(first_due),
                 blocker: blocker.map(|b: &str| (b.into(), d("2026-12-17"))),
                 alarm: Alarm::default(),
+                finished: None,
             })
             .unwrap();
     }
@@ -1413,6 +1612,7 @@ fn shots() {
                 due: d(due),
                 done: false,
                 alarm: Alarm::default(),
+                finished: None,
             })
             .unwrap();
     }

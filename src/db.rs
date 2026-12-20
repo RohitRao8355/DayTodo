@@ -114,6 +114,13 @@ CREATE TABLE snoozed (key TEXT PRIMARY KEY, until INTEGER NOT NULL);
 PRAGMA user_version = 8;
 ";
 
+/// So that reports can tell what was done in a week.
+const SCHEMA_FINISHED: &str = "
+ALTER TABLE work ADD COLUMN finished TEXT;
+ALTER TABLE actions ADD COLUMN finished TEXT;
+PRAGMA user_version = 9;
+";
+
 /// How many daily backups are kept.
 pub const BACKUPS: usize = 14;
 
@@ -188,6 +195,9 @@ impl Db {
         }
         if version < 8 {
             tx.execute_batch(SCHEMA_DETAILS)?;
+        }
+        if version < 9 {
+            tx.execute_batch(SCHEMA_FINISHED)?;
         }
         tx.commit()?;
         Ok(Self { conn })
@@ -366,6 +376,16 @@ impl Db {
             [task.id],
         )?;
         tx.commit()
+    }
+
+    /// Plans a task for that time of its day.
+    pub fn set_task_time(&self, id: i64, time: NaiveTime) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE tasks SET time = ?2 WHERE id = ?1",
+                params![id, time_text(Some(time))],
+            )
+            .map(drop)
     }
 
     pub fn move_task(&self, id: i64, date: NaiveDate) -> Result<()> {
@@ -568,7 +588,7 @@ impl Db {
     pub fn work(&self) -> Result<Vec<Work>> {
         self.conn
             .prepare(
-                "SELECT id, member, title, status, due, first_due, blocker, blocked_since, time, remind
+                "SELECT id, member, title, status, due, first_due, blocker, blocked_since, time, remind, finished
                  FROM work ORDER BY due, id",
             )?
             .query_map([], |r| {
@@ -585,6 +605,7 @@ impl Db {
                         None => None,
                     },
                     alarm: alarm(r, 8)?,
+                    finished: maybe_date(r, 10)?,
                 })
             })?
             .collect()
@@ -592,7 +613,10 @@ impl Db {
 
     pub fn actions(&self) -> Result<Vec<Action>> {
         self.conn
-            .prepare("SELECT id, member, title, mine, due, done, time, remind FROM actions ORDER BY due, id")?
+            .prepare(
+                "SELECT id, member, title, mine, due, done, time, remind, finished
+                 FROM actions ORDER BY due, id",
+            )?
             .query_map([], |r| {
                 Ok(Action {
                     id: r.get(0)?,
@@ -602,6 +626,7 @@ impl Db {
                     due: parsed(r, 4)?,
                     done: r.get(5)?,
                     alarm: alarm(r, 6)?,
+                    finished: maybe_date(r, 8)?,
                 })
             })?
             .collect()
@@ -663,8 +688,9 @@ impl Db {
         let (reason, since) = w.blocker.clone().unzip();
         self.conn.execute(
             "INSERT OR REPLACE INTO work
-                (id, member, title, status, due, first_due, blocker, blocked_since, time, remind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                (id, member, title, status, due, first_due, blocker, blocked_since, time, remind,
+                finished)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 (w.id != 0).then_some(w.id),
                 w.member,
@@ -676,6 +702,7 @@ impl Db {
                 since.map(|d| d.to_string()),
                 time_text(w.alarm.time),
                 w.alarm.remind,
+                w.finished.map(|d| d.to_string()),
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -689,8 +716,9 @@ impl Db {
 
     pub fn save_action(&self, a: &Action) -> Result<i64> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO actions (id, member, title, mine, due, done, time, remind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR REPLACE INTO actions
+                (id, member, title, mine, due, done, time, remind, finished)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 (a.id != 0).then_some(a.id),
                 a.member,
@@ -700,6 +728,7 @@ impl Db {
                 a.done,
                 time_text(a.alarm.time),
                 a.alarm.remind,
+                a.finished.map(|d| d.to_string()),
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -781,6 +810,13 @@ fn parsed(row: &Row, index: usize) -> Result<NaiveDate> {
     let text: String = row.get(index)?;
     text.parse()
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(e)))
+}
+
+fn maybe_date(row: &Row, index: usize) -> Result<Option<NaiveDate>> {
+    match row.get::<_, Option<String>>(index)? {
+        Some(_) => parsed(row, index).map(Some),
+        None => Ok(None),
+    }
 }
 
 fn parsed_time(row: &Row, index: usize) -> Result<NaiveTime> {

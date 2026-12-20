@@ -198,6 +198,67 @@ pub struct Drag {
     /// False until the pointer has moved far enough to not be a click.
     pub active: bool,
     pub over: Option<NaiveDate>,
+    /// The time it is over in the day's schedule.
+    pub time: Option<NaiveTime>,
+}
+
+/// Markdown added around the selection, or at the start of the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Bold,
+    Italic,
+    Heading,
+    List,
+}
+
+impl Format {
+    pub fn apply(self, content: &mut text_editor::Content) {
+        use text_editor::{Action, Edit, Motion};
+        let paste = |content: &mut text_editor::Content, text: String| {
+            content.perform(Action::Edit(Edit::Paste(std::sync::Arc::new(text))));
+        };
+        match self {
+            Format::Bold | Format::Italic => {
+                let mark = if self == Format::Bold { "**" } else { "*" };
+                let selected = content.selection();
+                paste(
+                    content,
+                    format!("{mark}{}{mark}", selected.as_deref().unwrap_or("")),
+                );
+                // With nothing selected, what is typed next goes between the marks.
+                if selected.is_none() {
+                    for _ in 0..mark.len() {
+                        content.perform(Action::Move(Motion::Left));
+                    }
+                }
+            }
+            Format::Heading | Format::List => {
+                content.perform(Action::Move(Motion::Home));
+                paste(
+                    content,
+                    if self == Format::Heading { "## " } else { "- " }.into(),
+                );
+                content.perform(Action::Move(Motion::End));
+            }
+        }
+    }
+}
+
+/// Text to look over, change and copy.
+pub struct Sheet {
+    pub title: String,
+    pub text: text_editor::Content,
+    pub copied: bool,
+}
+
+impl Sheet {
+    fn new(title: String, text: &str) -> Self {
+        Sheet {
+            title,
+            text: text_editor::Content::with_text(text),
+            copied: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -270,6 +331,15 @@ pub enum Message {
     PointerMoved(Point),
     DragOver(NaiveDate),
     DragOut(NaiveDate),
+    /// Over the day's schedule, this far down it.
+    DragAt(NaiveDate, f32),
+    LeaveHours,
+    Agenda(i64),
+    Format(Format),
+    Report,
+    SheetAction(text_editor::Action),
+    CopySheet,
+    CloseSheet,
     Released,
     Key(Key, keyboard::Modifiers),
     Escape,
@@ -329,6 +399,7 @@ pub struct App {
     pub editor: Option<Editor>,
     /// What is searched for, while the search is open.
     pub search: Option<String>,
+    pub sheet: Option<Sheet>,
     /// Which of the results the arrow keys are on.
     pub picked: usize,
     pub drag: Option<Drag>,
@@ -343,6 +414,8 @@ pub struct App {
     pub actions: Vec<Action>,
     /// Newest first.
     pub notes: Vec<Note>,
+    /// Each note's text, read as Markdown.
+    pub note_text: std::collections::HashMap<i64, Vec<iced::widget::markdown::Item>>,
     /// The developer whose page is open.
     pub member: Option<i64>,
     pub confirm_member: bool,
@@ -390,6 +463,7 @@ impl App {
             confirm_project: None,
             editor: None,
             search: None,
+            sheet: None,
             picked: 0,
             drag: None,
             deleted: None,
@@ -405,6 +479,7 @@ impl App {
             work: Vec::new(),
             actions: Vec::new(),
             notes: Vec::new(),
+            note_text: Default::default(),
             member: None,
             confirm_member: false,
             show_done: false,
@@ -625,6 +700,10 @@ impl App {
             self.members = members;
             self.work = work;
             self.actions = actions;
+            self.note_text = notes
+                .iter()
+                .map(|n| (n.id, iced::widget::markdown::parse(&n.text).collect()))
+                .collect();
             self.notes = notes;
             if !self.members.iter().any(|m| Some(m.id) == self.member) {
                 self.member = self.members.first().map(|m| m.id);
@@ -848,6 +927,7 @@ impl App {
                     at: Point::ORIGIN,
                     active: false,
                     over: None,
+                    time: None,
                 })
             }
             Message::PointerMoved(at) => {
@@ -860,6 +940,7 @@ impl App {
             Message::DragOver(day) => {
                 if let Some(drag) = &mut self.drag {
                     drag.over = Some(day);
+                    drag.time = None;
                 }
             }
             Message::DragOut(day) => {
@@ -869,11 +950,46 @@ impl App {
                     drag.over = None;
                 }
             }
+            Message::DragAt(day, y) => {
+                if let Some(drag) = &mut self.drag {
+                    drag.over = Some(day);
+                    // To the quarter hour, and never past the end of the day.
+                    let minutes = ((y / HOUR * 60.0) as u32 / 15 * 15).min(24 * 60 - 15);
+                    drag.time = NaiveTime::from_hms_opt(minutes / 60, minutes % 60, 0);
+                }
+            }
+            Message::LeaveHours => {
+                if let Some(drag) = &mut self.drag {
+                    drag.time = None;
+                }
+            }
+            Message::Agenda(member) => {
+                let name = self.members.iter().find(|m| m.id == member);
+                let title = format!("1:1 agenda for {}", name.map_or("", |m| &m.name));
+                self.sheet = Some(Sheet::new(title, &self.agenda(member)));
+            }
+            Message::Report => {
+                self.sheet = Some(Sheet::new("Weekly team report".into(), &self.report()));
+            }
+            Message::SheetAction(action) => {
+                if let Some(sheet) = &mut self.sheet {
+                    sheet.copied &= !action.is_edit();
+                    sheet.text.perform(action);
+                }
+            }
+            Message::CopySheet => {
+                if let Some(sheet) = &mut self.sheet {
+                    sheet.copied = true;
+                    return iced::clipboard::write(sheet.text.text());
+                }
+            }
+            Message::CloseSheet => self.sheet = None,
             Message::Released => return self.release(),
             Message::Escape => {
                 if self.drag.take().is_none()
                     && self.editor.take().is_none()
                     && self.search.take().is_none()
+                    && self.sheet.take().is_none()
                 {
                     self.confirm_project = None;
                 }
@@ -1019,11 +1135,13 @@ impl App {
                 }
             }
             Message::NoteText(action) => self.edit(|e| e.note.perform(action)),
+            Message::Format(format) => self.edit(|e| format.apply(&mut e.note)),
             Message::ShowNotes(show) => self.show_notes = show,
             Message::SetStatus(id, status) => {
                 if let Some(work) = self.work.iter().find(|w| w.id == id) {
                     let result = self.db.save_work(&Work {
                         status,
+                        finished: self.finished(status == Status::Done, work.finished),
                         ..work.clone()
                     });
                     self.stored(result);
@@ -1033,6 +1151,7 @@ impl App {
                 if let Some(action) = self.actions.iter().find(|a| a.id == id) {
                     let result = self.db.save_action(&Action {
                         done: !action.done,
+                        finished: self.finished(!action.done, action.finished),
                         ..action.clone()
                     });
                     self.stored(result);
@@ -1198,6 +1317,11 @@ impl App {
         }
     }
 
+    /// When something done was finished: the day it first was, or today.
+    fn finished(&self, done: bool, before: Option<NaiveDate>) -> Option<NaiveDate> {
+        done.then(|| before.unwrap_or(self.today))
+    }
+
     fn release(&mut self) -> Command<Message> {
         let Some(drag) = self.drag.take() else {
             return Command::none();
@@ -1208,10 +1332,14 @@ impl App {
         if !drag.active {
             return self.open_task(task.id);
         }
-        if let Some(day) = drag.over
-            && day != task.date
-        {
-            let result = self.db.move_task(task.id, day);
+        if let Some(day) = drag.over {
+            let mut result = Ok(());
+            if day != task.date {
+                result = self.db.move_task(task.id, day);
+            }
+            if let Some(time) = drag.time {
+                result = result.and_then(|()| self.db.set_task_time(task.id, time));
+            }
             self.stored(result);
         }
         Command::none()
@@ -1310,6 +1438,8 @@ impl App {
                     first_due: old.map_or(date, |w| w.first_due),
                     blocker: (!reason.is_empty()).then(|| (reason.to_owned(), since)),
                     alarm,
+                    finished: (editor.status == Status::Done)
+                        .then(|| old.and_then(|w| w.finished).unwrap_or(self.today)),
                 })
             }
             Kind::Action => {
@@ -1322,6 +1452,7 @@ impl App {
                     due: date,
                     done: old.is_some_and(|a| a.done),
                     alarm,
+                    finished: old.and_then(|a| a.finished),
                 })
             }
             Kind::Note => self.db.save_note(&Note {
@@ -1420,7 +1551,7 @@ impl App {
             let y = self.picked as f32 / last.max(1) as f32;
             return operation::snap_to(SEARCH_LIST, RelativeOffset { x: 0.0, y });
         }
-        if self.editor.is_some() || modifiers.command() || modifiers.alt() {
+        if self.editor.is_some() || self.sheet.is_some() || modifiers.command() || modifiers.alt() {
             return Command::none();
         }
         let message = match key.as_ref() {

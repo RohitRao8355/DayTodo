@@ -332,6 +332,8 @@ pub struct Work {
     /// What is in the way, and since when.
     pub blocker: Option<(String, NaiveDate)>,
     pub alarm: Alarm,
+    /// When it was marked done.
+    pub finished: Option<NaiveDate>,
 }
 
 impl Work {
@@ -356,6 +358,7 @@ pub struct Action {
     pub due: NaiveDate,
     pub done: bool,
     pub alarm: Alarm,
+    pub finished: Option<NaiveDate>,
 }
 
 /// What was discussed in a 1:1.

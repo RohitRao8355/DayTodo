@@ -60,6 +60,7 @@ backup over `dayboard.db`. Then log out and back in.
   "Call Asha next friday" or "Trip 3 jan". They are read at the start or the end of the
   title, and the dialog shows what it understood before you save.
 - A task can have notes and subtasks. A repeating task starts its subtasks again.
+- Drag a task onto an hour in the day's schedule to plan it for that time.
 - Press `/` to search tasks, events, work, 1:1 items and notes.
 - Click a task to edit it, or drag it to another day.
 - Dragging a repeating task moves only that occurrence. Changing its date in the
@@ -79,6 +80,11 @@ backup over `dayboard.db`. Then log out and back in.
   a day ahead. Events with a time can remind you too. `install.sh` adds a timer
   (`dayboard-remind.timer`) so this works while the window is closed. With GitLab
   connected it also looks every five minutes for new review requests.
+- On the Team page, Weekly report writes what each developer finished this week and
+  what is blocked, late or in progress. 1:1 agenda on a developer's page lists what
+  to follow up, their work, merge requests and what was done since the last 1:1.
+  Both can be changed and copied.
+- Notes from a 1:1 can use Markdown: Bold, Italic, Heading and List buttons, or Ctrl+B and Ctrl+I.
 - On Ubuntu, click a notification to open the item or merge request, or snooze a
   reminder for 10 minutes or an hour.
 - Settings has four themes and switches for notifications: all of them, deadlines
@@ -116,6 +122,7 @@ builds and publishes the files for all three systems.
 - `src/tray.rs`: the top bar icon (Linux)
 - `src/quick.rs`: dates and times typed in a title
 - `src/search.rs`: search
+- `src/report.rs`: the 1:1 agenda and weekly report
 - `src/link.rs`: reaching the open window from another launch
 - `src/app.rs`: state and updates
 - `src/view.rs`, `src/team.rs`, `src/settings.rs`, `src/style.rs`: interface

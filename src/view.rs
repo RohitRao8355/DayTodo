@@ -1,6 +1,6 @@
 //! Everything drawn on screen.
 
-use crate::app::{App, Editor, HOUR, Kind, Message, Mode, SCHEDULE, TITLE_INPUT};
+use crate::app::{App, Editor, Format, HOUR, Kind, Message, Mode, SCHEDULE, TITLE_INPUT};
 use crate::model::*;
 use crate::reminders::describe;
 use crate::style;
@@ -42,9 +42,10 @@ impl App {
         // Always three layers, so opening one never resets the others.
         let overlay = match &self.editor {
             Some(editor) => self.dialog(editor),
-            None => match &self.search {
-                Some(query) => self.search_box(query),
-                None => self.ghost().unwrap_or_else(|| space().into()),
+            None => match (&self.sheet, &self.search) {
+                (Some(sheet), _) => self.sheet_box(sheet),
+                (_, Some(query)) => self.search_box(query),
+                _ => self.ghost().unwrap_or_else(|| space().into()),
             },
         };
         let notice = self.notice().unwrap_or_else(|| space().into());
@@ -581,17 +582,29 @@ impl App {
             .into()
         }));
 
-        // Short events are drawn, and kept apart, as if they took half an hour.
-        let events: Vec<_> = self.events_on(day).filter(|e| e.time.is_some()).collect();
-        let spans: Vec<_> = events
-            .iter()
-            .filter_map(|e| e.time)
-            .map(|(start, end)| {
-                let minutes = |t: chrono::NaiveTime| t.hour() * 60 + t.minute();
-                let start = minutes(start).min(24 * 60 - 30);
-                (start, minutes(end).max(start + 30))
-            })
-            .collect();
+        // Short events, and planned tasks, are drawn and kept apart as if they
+        // took half an hour.
+        let minutes = |t: chrono::NaiveTime| t.hour() * 60 + t.minute();
+        let span = |start, end| {
+            let start = minutes(start).min(24 * 60 - 30);
+            (start, minutes(end).max(start + 30))
+        };
+        let mut items: Vec<((u32, u32), Option<El<'_>>)> = Vec::new();
+        for event in self.events_on(day) {
+            if let Some((start, end)) = event.time {
+                let (from, to) = span(start, end);
+                items.push(((from, to), Some(event_block(event, height(to - from)))));
+            }
+        }
+        for task in self.tasks_on(day) {
+            if let Some(at) = task.alarm.time {
+                let (from, to) = span(at, at);
+                items.push(((from, to), Some(self.task_block(task, height(to - from)))));
+            }
+        }
+        // Laying out needs them in order.
+        items.sort_by_key(|item| item.0);
+        let (spans, mut cards): (Vec<_>, Vec<_>) = items.into_iter().unzip();
         let mut blocks = column![];
         let mut at = 0;
         for cluster in lay_out(&spans) {
@@ -604,7 +617,7 @@ impl App {
                     let (from, to) = spans[i];
                     column = column
                         .push(space().height(height(from - at)))
-                        .push(event_block(events[i], height(to - from)));
+                        .push(cards[i].take().unwrap_or_else(|| space().into()));
                     at = to;
                 }
                 end = end.max(at);
@@ -629,7 +642,70 @@ impl App {
         } else {
             space().into()
         };
-        stack![hours, blocks, now].into()
+        // Where a dragged task would go.
+        let target: El<'_> = match &self.drag {
+            Some(drag) if drag.active && drag.over == Some(day) && drag.time.is_some() => {
+                let time = drag.time.unwrap_or_default();
+                column![
+                    space().height((height(minutes(time)) - 10.0).max(0.0)),
+                    row![
+                        container(space())
+                            .width(Fill)
+                            .height(2)
+                            .style(style::fill(style::c().today, 1.0)),
+                        container(
+                            text(time.format("%H:%M").to_string())
+                                .size(12)
+                                .color(style::c().on_today)
+                        )
+                        .padding([2, 6])
+                        .style(style::fill(style::c().today, 4.0)),
+                    ]
+                    .align_y(Center),
+                ]
+                .padding(Padding::ZERO.left(GUTTER - 6.0).right(12))
+                .into()
+            }
+            _ => space().into(),
+        };
+        let timeline = stack![hours, blocks, now, target];
+        if self.drag.is_some() {
+            mouse_area(timeline)
+                .on_move(move |at| Message::DragAt(day, at.y))
+                .on_exit(Message::LeaveHours)
+                .into()
+        } else {
+            timeline.into()
+        }
+    }
+
+    /// A task planned for a time, in the day's schedule.
+    fn task_block<'a>(&'a self, task: &'a Task, height: f32) -> El<'a> {
+        let when = task.alarm.time.map(|t| t.format("%H:%M").to_string());
+        let content = row![
+            check(task, 14.0),
+            text(&task.title)
+                .size(14)
+                .color(self.title_color(task))
+                .wrapping(Wrapping::None),
+            text(when.unwrap_or_default())
+                .size(12)
+                .color(style::c().muted)
+                .wrapping(Wrapping::None),
+        ]
+        .spacing(8)
+        .align_y(Center);
+        let card = container(content)
+            .width(Fill)
+            .height(Fill)
+            .padding([0, 9])
+            .align_y(Center)
+            .clip(true)
+            .style(style::outlined(style::c().raised, style::c().line, 5.0));
+        container(draggable(task, card))
+            .height(height)
+            .padding(Padding::ZERO.top(1).bottom(1))
+            .into()
     }
 
     fn task_card<'a>(&'a self, task: &'a Task, in_overdue: bool) -> El<'a> {
@@ -822,15 +898,32 @@ impl App {
             Kind::Gitlab => "https://gitlab.example.com",
         };
         let title: El<'_> = if editor.kind == Kind::Note {
-            text_editor(&editor.note)
-                .id(TITLE_INPUT)
-                .placeholder(hint)
-                .on_action(Message::NoteText)
-                .size(15)
-                .padding([10, 12])
-                .height(300)
-                .style(style::editor)
-                .into()
+            column![
+                format_bar(),
+                text_editor(&editor.note)
+                    .id(TITLE_INPUT)
+                    .placeholder(hint)
+                    .on_action(Message::NoteText)
+                    .key_binding(|press| {
+                        use iced::keyboard::Key;
+                        use text_editor::Binding;
+                        let format = match press.key.as_ref() {
+                            Key::Character("b") => Format::Bold,
+                            Key::Character("i") => Format::Italic,
+                            _ => return Binding::from_key_press(press),
+                        };
+                        if press.modifiers.command() {
+                            return Some(Binding::Custom(Message::Format(format)));
+                        }
+                        Binding::from_key_press(press)
+                    })
+                    .size(15)
+                    .padding([10, 12])
+                    .height(300)
+                    .style(style::editor),
+            ]
+            .spacing(8)
+            .into()
         } else {
             text_input(hint, &editor.title)
                 .id(TITLE_INPUT)
@@ -1258,6 +1351,30 @@ fn steps(editor: &Editor) -> El<'_> {
             .size(14)
             .padding([8, 12])
             .style(style::input),
+    )
+    .into()
+}
+
+/// Buttons that add Markdown to a note.
+fn format_bar<'a>() -> El<'a> {
+    let mut bar = row![].spacing(4).align_y(Center);
+    for (label, format) in [
+        ("Bold", Format::Bold),
+        ("Italic", Format::Italic),
+        ("Heading", Format::Heading),
+        ("List", Format::List),
+    ] {
+        bar = bar.push(
+            button(text(label).size(12))
+                .padding([4, 8])
+                .style(style::quiet)
+                .on_press(Message::Format(format)),
+        );
+    }
+    bar.push(
+        text("Or type Markdown, like **bold**")
+            .size(12)
+            .color(style::c().muted),
     )
     .into()
 }
