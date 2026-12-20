@@ -76,7 +76,7 @@ impl App {
             .style(style::side_input);
 
         let mut top = column![
-            row![logo(), text("Dayboard").size(20).font(style::BOLD)]
+            row![logo(), text("Daytodo").size(20).font(style::BOLD)]
                 .spacing(10)
                 .align_y(Center),
             column![
@@ -1087,7 +1087,7 @@ impl App {
                     ))
                     .push(note(
                         "In GitLab, open your profile preferences, then Access tokens, and make \
-                         one with only the read_api scope. Dayboard never changes anything in \
+                         one with only the read_api scope. Daytodo never changes anything in \
                          GitLab. The token is saved on this computer, readable only by you.",
                     ));
                 if editor.title.trim_start().starts_with("http://") {

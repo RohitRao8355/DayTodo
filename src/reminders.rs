@@ -169,7 +169,7 @@ pub fn check(path: &Path, gitlab: Option<&Path>) -> Result<(), String> {
     let now = chrono::Local::now();
     // A failed backup must not hold up the reminders.
     if let Err(error) = db.back_up(&crate::db::backup_dir(path), now.naive_local()) {
-        eprintln!("dayboard: {error}");
+        eprintln!("daytodo: {error}");
     }
     let notify = db.notify().map_err(|e| e.to_string())?;
     // Deadlines first: they must not wait for a slow network.
@@ -226,7 +226,7 @@ pub fn announce(
 pub fn test() -> Result<(), String> {
     show(&Reminder {
         key: String::new(),
-        title: "Dayboard notifications work".into(),
+        title: "Daytodo notifications work".into(),
         body: "Reminders and review requests will look like this.".into(),
     })
 }
@@ -241,8 +241,8 @@ fn show(reminder: &Reminder) -> Result<(), String> {
     let body = markup(&reminder.body);
     finished(
         Command::new("notify-send")
-            .args(["--app-name=Dayboard", "--icon=dayboard"])
-            .args(["--hint=string:desktop-entry:dayboard", "--"])
+            .args(["--app-name=Daytodo", "--icon=daytodo"])
+            .args(["--hint=string:desktop-entry:daytodo", "--"])
             .args([&reminder.title, &body]),
     )
 }
@@ -372,13 +372,13 @@ pub mod interactive {
         if !is_link(&reminder.key) {
             buttons.extend(["10", "Snooze 10 min", "60", "Snooze 1 hour"]);
         }
-        let hints = HashMap::from([("desktop-entry", Value::from("dayboard"))]);
+        let hints = HashMap::from([("desktop-entry", Value::from("daytodo"))]);
         let shown: u32 = server.call(
             "Notify",
             &(
-                "Dayboard",
+                "Daytodo",
                 0u32,
-                "dayboard",
+                "daytodo",
                 &reminder.title,
                 markup(&reminder.body),
                 buttons,

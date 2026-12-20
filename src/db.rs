@@ -138,7 +138,7 @@ pub fn backups(dir: &Path) -> Vec<NaiveDate> {
         .flatten()
         .filter_map(|file| {
             let name = file.file_name().into_string().ok()?;
-            let day = name.strip_prefix("dayboard-")?.strip_suffix(".db")?;
+            let day = name.strip_prefix("daytodo-")?.strip_suffix(".db")?;
             day.parse().ok()
         })
         .collect();
@@ -146,9 +146,9 @@ pub fn backups(dir: &Path) -> Vec<NaiveDate> {
     days
 }
 
-/// Normally `~/.local/share/dayboard/dayboard.db` on Linux.
+/// Normally `~/.local/share/daytodo/daytodo.db` on Linux.
 pub fn default_path() -> Option<PathBuf> {
-    Some(crate::paths::data()?.join("dayboard.db"))
+    Some(crate::paths::data()?.join("daytodo.db"))
 }
 
 impl Db {
@@ -209,7 +209,7 @@ impl Db {
         dir: &Path,
         now: chrono::NaiveDateTime,
     ) -> std::result::Result<(), String> {
-        let file = |day: NaiveDate| dir.join(format!("dayboard-{day}.db"));
+        let file = |day: NaiveDate| dir.join(format!("daytodo-{day}.db"));
         let today = now.date();
         if file(today).exists() {
             return Ok(());
@@ -961,9 +961,9 @@ mod tests {
 
     #[test]
     fn backups_are_daily_complete_and_limited() {
-        let root = std::env::temp_dir().join(format!("dayboard-backup-{}", std::process::id()));
-        let dir = backup_dir(&root.join("dayboard.db"));
-        let db = Db::open(&root.join("dayboard.db")).unwrap();
+        let root = std::env::temp_dir().join(format!("daytodo-backup-{}", std::process::id()));
+        let dir = backup_dir(&root.join("daytodo.db"));
+        let db = Db::open(&root.join("daytodo.db")).unwrap();
         db.save_task(&task("Keep me", "2026-12-20", Repeat::Never))
             .unwrap();
         let at = |day: NaiveDate| day.and_hms_opt(9, 0, 0).unwrap();
@@ -971,7 +971,7 @@ mod tests {
         db.back_up(&dir, at(first)).unwrap();
         db.back_up(&dir, at(first)).unwrap();
         assert_eq!(backups(&dir), [first]);
-        let copy = Db::open(&dir.join("dayboard-2026-12-01.db")).unwrap();
+        let copy = Db::open(&dir.join("daytodo-2026-12-01.db")).unwrap();
         assert_eq!(copy.tasks().unwrap(), db.tasks().unwrap());
         drop(copy);
 
@@ -996,7 +996,7 @@ mod tests {
 
     #[test]
     fn data_survives_reopening_the_file() {
-        let dir = std::env::temp_dir().join(format!("dayboard-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("daytodo-test-{}", std::process::id()));
         let path = dir.join("nested/test.db");
         let event = Event {
             id: 0,

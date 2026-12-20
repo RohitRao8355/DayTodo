@@ -130,7 +130,7 @@ static DAYLIGHT: Palette = Palette {
     ],
 };
 
-/// The quiet greys Dayboard started with.
+/// The quiet greys Daytodo started with.
 static GRAPHITE: Palette = Palette {
     base: color!(0x1B1A20),
     side: color!(0x232229),

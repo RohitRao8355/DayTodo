@@ -552,7 +552,7 @@ fn editing_a_developer_keeps_their_items() {
 
 #[test]
 fn connect_to_gitlab_and_see_what_waits_for_review() {
-    let dir = std::env::temp_dir().join(format!("dayboard-connect-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("daytodo-connect-{}", std::process::id()));
     let path = dir.join("gitlab.json");
     let (mut app, maya) = with_member("Maya");
     app = app.connect(Some(path.clone())).0;
@@ -1382,10 +1382,10 @@ fn midnight_moves_today_without_losing_your_place() {
     assert_eq!(app.focus, d("2027-03-01"));
 }
 
-/// `DAYBOARD_SHOTS=/some/dir cargo test shots` writes PNGs of each screen.
+/// `DAYTODO_SHOTS=/some/dir cargo test shots` writes PNGs of each screen.
 #[test]
 fn shots() {
-    let Some(dir) = std::env::var_os("DAYBOARD_SHOTS").map(std::path::PathBuf::from) else {
+    let Some(dir) = std::env::var_os("DAYTODO_SHOTS").map(std::path::PathBuf::from) else {
         return;
     };
     let mut app = empty();
@@ -1713,6 +1713,65 @@ fn shots() {
     shot(&app, "work");
     let _ = app.update(Message::EditNote(app.notes[0].id));
     shot(&app, "note");
+
+    // Frames for a short video of the newest features.
+    if std::env::var_os("DAYTODO_TOUR").is_none() {
+        return;
+    }
+    let _ = app.update(Message::CloseEditor);
+    let tour = |app: &App, name: &str| shot_at(app, &format!("tour-{name}"), SIZE);
+    app.mode = Mode::Team;
+    app.member = Some(1);
+    let mut done = app
+        .work
+        .iter()
+        .find(|w| w.member == 1 && w.blocker.is_none())
+        .unwrap()
+        .clone();
+    done.status = Status::Done;
+    done.finished = Some(d("2026-12-17"));
+    app.db.save_work(&done).unwrap();
+    app.reload();
+    tour(&app, "01-team");
+    let _ = app.update(Message::Agenda(1));
+    tour(&app, "02-agenda");
+    let _ = app.update(Message::Report);
+    tour(&app, "03-report");
+    let _ = app.update(Message::CloseSheet);
+    let _ = app.update(Message::NewFor(Kind::Note, 1));
+    let paste = text_editor::Edit::Paste(std::sync::Arc::new(
+        "## Career\n- Wants more **backend** work\n- Pair on the *cart API* next week".into(),
+    ));
+    let _ = app.update(Message::NoteText(text_editor::Action::Edit(paste)));
+    tour(&app, "04-note");
+    let _ = app.update(Message::Save);
+    shot_at(&app, "tour-05-notes", Size::new(SIZE.width, 1500.0));
+    app.mode = Mode::Day;
+    let task = app
+        .tasks
+        .iter()
+        .find(|t| t.date == app.today && !t.done)
+        .unwrap()
+        .id;
+    let _ = app.update(Message::Press(task));
+    let _ = app.update(Message::PointerMoved(Point::ORIGIN));
+    let over = Point::new(1500.0, 120.0 + 9.0 * HOUR);
+    let _ = app.update(Message::PointerMoved(over));
+    let _ = app.update(Message::DragAt(app.today, 9.0 * HOUR + 10.0));
+    tour(&app, "06-drag");
+    let _ = app.update(Message::Released);
+    tour(&app, "07-planned");
+    let _ = app.update(Message::OpenSearch);
+    let _ = app.update(Message::Search("cart".into()));
+    let _ = app.update(Message::Key(
+        Key::Named(Named::ArrowDown),
+        Default::default(),
+    ));
+    tour(&app, "08-search");
+    let _ = app.update(Message::CloseSearch);
+    let _ = app.update(Message::New(Kind::Task, app.today));
+    let _ = app.update(Message::Title("Send report tomorrow 5pm".into()));
+    tour(&app, "09-quick");
 }
 
 #[test]

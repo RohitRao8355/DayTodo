@@ -23,7 +23,7 @@ pub struct Config {
     pub newest_first: bool,
 }
 
-/// Normally `~/.config/dayboard/gitlab.json` on Linux.
+/// Normally `~/.config/daytodo/gitlab.json` on Linux.
 pub fn default_path() -> Option<PathBuf> {
     Some(crate::paths::config()?.join("gitlab.json"))
 }
@@ -760,7 +760,7 @@ pub mod tests {
 
     #[test]
     fn the_token_file_is_private() {
-        let dir = std::env::temp_dir().join(format!("dayboard-gitlab-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("daytodo-gitlab-{}", std::process::id()));
         let path = dir.join("gitlab.json");
         assert!(Config::load(&path).unwrap().is_none());
         for token in ["first", "second"] {

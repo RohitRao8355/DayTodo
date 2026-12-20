@@ -1003,7 +1003,7 @@ impl App {
                     let gitlab = self.gitlab_path.clone();
                     std::thread::spawn(move || {
                         if let Err(error) = crate::reminders::check(&path, gitlab.as_deref()) {
-                            eprintln!("dayboard: {error}");
+                            eprintln!("daytodo: {error}");
                         }
                     });
                 }
@@ -1593,10 +1593,10 @@ fn open_window(size: Size) -> Command<Message> {
     let settings = window::Settings {
         size,
         min_size: Some(Size::new(1000.0, 640.0)),
-        // Matches dayboard.desktop, so the dock shows the right icon.
+        // Matches daytodo.desktop, so the dock shows the right icon.
         #[cfg(target_os = "linux")]
         platform_specific: window::settings::PlatformSpecific {
-            application_id: "dayboard".into(),
+            application_id: "daytodo".into(),
             ..Default::default()
         },
         ..Default::default()

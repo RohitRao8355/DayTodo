@@ -23,7 +23,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let Some(path) = db::default_path() else {
-        eprintln!("dayboard: no folder was found to save tasks in; is HOME set?");
+        eprintln!("daytodo: no folder was found to save tasks in; is HOME set?");
         return ExitCode::FAILURE;
     };
     let argument = std::env::args().nth(1);
@@ -54,7 +54,7 @@ fn main() -> ExitCode {
     }
     // Report storage problems here, before a window exists.
     if let Err(error) = db::Db::open(&path) {
-        eprintln!("dayboard: could not open the task database: {error}");
+        eprintln!("daytodo: could not open the task database: {error}");
         return ExitCode::FAILURE;
     }
 
@@ -69,7 +69,7 @@ fn main() -> ExitCode {
     };
     // A daemon may swap its window for a new one; it ends when that is closed.
     let result = iced::daemon(boot, app::App::update, view)
-        .title(|_: &app::App, _| "Dayboard".to_owned())
+        .title(|_: &app::App, _| "Daytodo".to_owned())
         .theme(|app: &app::App, _| style::theme(app.look))
         .subscription(app::App::subscription)
         .font(style::REGULAR_FILE)
@@ -88,7 +88,7 @@ fn finish(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("dayboard: {error}");
+            eprintln!("daytodo: {error}");
             ExitCode::FAILURE
         }
     }

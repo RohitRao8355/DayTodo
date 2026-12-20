@@ -93,7 +93,7 @@ pub fn listen(path: &PathBuf) -> mpsc::UnboundedReceiver<Request> {
             });
         }
         // The window works without it; launching again opens a second one.
-        Err(error) => eprintln!("dayboard: {}: {error}", path.display()),
+        Err(error) => eprintln!("daytodo: {}: {error}", path.display()),
     }
     receiver
 }
@@ -162,9 +162,9 @@ mod tests {
 
     #[test]
     fn a_second_launch_reaches_the_open_window() {
-        let dir = std::env::temp_dir().join(format!("dayboard-link-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("daytodo-link-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = path(&dir.join("dayboard.db"));
+        let path = path(&dir.join("daytodo.db"));
         assert!(!send(&path, Request::Show), "nothing is open");
 
         // A socket file whose window has gone must not get in the way.

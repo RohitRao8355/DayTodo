@@ -1,4 +1,4 @@
-# Dayboard
+# Daytodo
 
 A day planner for the desktop, written in Rust with [Iced](https://iced.rs).
 Month, week and day views, tasks with projects, priorities and repeats, and calendar
@@ -10,29 +10,29 @@ events. Everything is stored locally in SQLite.
 
 | System | Download |
 |---|---|
-| Ubuntu 22.04 or newer (Intel/AMD) | [dayboard-ubuntu-amd64.deb](https://github.com/RohitRao8355/dayboard/releases/latest/download/dayboard-ubuntu-amd64.deb) |
-| macOS 11 or newer (Apple silicon and Intel) | [Dayboard-mac.dmg](https://github.com/RohitRao8355/dayboard/releases/latest/download/Dayboard-mac.dmg) |
-| Windows 10 or 11 (Intel/AMD) | [Dayboard-windows.exe](https://github.com/RohitRao8355/dayboard/releases/latest/download/Dayboard-windows.exe) |
+| Ubuntu 22.04 or newer (Intel/AMD) | [daytodo-ubuntu-amd64.deb](https://github.com/RohitRao8355/dayboard/releases/latest/download/daytodo-ubuntu-amd64.deb) |
+| macOS 11 or newer (Apple silicon and Intel) | [Daytodo-mac.dmg](https://github.com/RohitRao8355/dayboard/releases/latest/download/Daytodo-mac.dmg) |
+| Windows 10 or 11 (Intel/AMD) | [Daytodo-windows.exe](https://github.com/RohitRao8355/dayboard/releases/latest/download/Daytodo-windows.exe) |
 
 These links always give the newest version. The [release page](https://github.com/RohitRao8355/dayboard/releases/latest) says what it is
 and has checksums.
 
 **Ubuntu:** in the folder you downloaded it to, run
 
-    sudo apt install ./dayboard-ubuntu-amd64.deb
+    sudo apt install ./daytodo-ubuntu-amd64.deb
 
-Then open Dayboard from Activities. Log out and back in once to
+Then open Daytodo from Activities. Log out and back in once to
 start the top bar icon and the reminders that work while the window is closed.
 
-**Mac:** open `Dayboard-mac.dmg` and drag Dayboard to
+**Mac:** open `Daytodo-mac.dmg` and drag Daytodo to
 Applications. The app is not signed with an Apple developer certificate, so the
 first time macOS will refuse to open it. Go to System Settings > Privacy & Security,
-find the message about Dayboard, and click Open Anyway.
+find the message about Daytodo, and click Open Anyway.
 
-**Windows:** open `Dayboard-windows.exe`; there is nothing to install. It is not signed, so if Windows shows "Windows protected your PC", click
+**Windows:** open `Daytodo-windows.exe`; there is nothing to install. It is not signed, so if Windows shows "Windows protected your PC", click
 More info, then Run anyway. Notifications appear under the name Windows PowerShell.
 
-On Mac and Windows, notifications appear only while Dayboard is open, and there is no
+On Mac and Windows, notifications appear only while Daytodo is open, and there is no
 top bar icon.
 
 **To update,** download the new file and install it the same way. Your tasks are kept.
@@ -41,15 +41,15 @@ Each person's tasks stay on their own computer; nothing is shared between users.
 
 | System | Tasks | GitLab connection |
 |---|---|---|
-| Ubuntu | `~/.local/share/dayboard` | `~/.config/dayboard` |
-| Mac | `~/Library/Application Support/dayboard` | the same folder |
-| Windows | `%APPDATA%\dayboard` | the same folder |
+| Ubuntu | `~/.local/share/daytodo` | `~/.config/daytodo` |
+| Mac | `~/Library/Application Support/daytodo` | the same folder |
+| Windows | `%APPDATA%\daytodo` | the same folder |
 
-Dayboard saves a copy once a day in `backups` in the tasks folder and keeps the last
+Daytodo saves a copy once a day in `backups` in the tasks folder and keeps the last
 14. They are on the same disk, so also copy that folder somewhere else now and then.
-To restore one, close Dayboard, stop the top bar icon and the timer on Ubuntu
-(`systemctl --user stop dayboard-tray.service dayboard-remind.timer`), and copy the
-backup over `dayboard.db`. Then log out and back in.
+To restore one, close Daytodo, stop the top bar icon and the timer on Ubuntu
+(`systemctl --user stop daytodo-tray.service daytodo-remind.timer`), and copy the
+backup over `daytodo.db`. Then log out and back in.
 
 ## Using it
 
@@ -70,7 +70,7 @@ backup over `dayboard.db`. Then log out and back in.
   and the action items and dated notes from your 1:1s. Your own items also appear in the day view.
 - Connect GitLab in Team to list developers' merge requests that wait for your
   review. It needs a personal access token with the read_api scope, kept in
-  `~/.config/dayboard/gitlab.json`, readable only by you. It checks every five
+  `~/.config/daytodo/gitlab.json`, readable only by you. It checks every five
   minutes while open and only reads. Sort them by the date they were opened.
   It also marks failed pipelines and unresolved comments, and lists what you have
   reviewed that now waits on the developer. For me lists only merge requests where
@@ -78,7 +78,7 @@ backup over `dayboard.db`. Then log out and back in.
   by unresolved comments or drafts.
 - Give a task, work or 1:1 item a time to be reminded before it, from 5 minutes to
   a day ahead. Events with a time can remind you too. `install.sh` adds a timer
-  (`dayboard-remind.timer`) so this works while the window is closed. With GitLab
+  (`daytodo-remind.timer`) so this works while the window is closed. With GitLab
   connected it also looks every five minutes for new review requests.
 - On the Team page, Weekly report writes what each developer finished this week and
   what is blocked, late or in progress. 1:1 agenda on a developer's page lists what
@@ -89,8 +89,8 @@ backup over `dayboard.db`. Then log out and back in.
   reminder for 10 minutes or an hour.
 - Settings has four themes and switches for notifications: all of them, deadlines
   and events, or review requests. Switched off, the timer skips them too.
-- `install.sh` also puts an icon in the top bar (`dayboard-tray.service`), with what
-  is due today, Open Dayboard and New task. Opening Dayboard again brings the open
+- `install.sh` also puts an icon in the top bar (`daytodo-tray.service`), with what
+  is due today, Open Daytodo and New task. Opening Daytodo again brings the open
   window to the front instead of starting a second one.
 - Completing a repeating task creates the next one, always after today.
 - Unfinished tasks from earlier days are listed under Overdue on today.
@@ -126,7 +126,7 @@ builds and publishes the files for all three systems.
 - `src/link.rs`: reaching the open window from another launch
 - `src/app.rs`: state and updates
 - `src/view.rs`, `src/team.rs`, `src/settings.rs`, `src/style.rs`: interface
-- `src/tests.rs`: headless interface tests; `DAYBOARD_SHOTS=/some/dir cargo test shots`
+- `src/tests.rs`: headless interface tests; `DAYTODO_SHOTS=/some/dir cargo test shots`
   also saves a picture of each screen
 
 The [Ubuntu fonts](assets/fonts) are included under the

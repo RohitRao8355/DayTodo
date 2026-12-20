@@ -1,5 +1,5 @@
 [Unit]
-Description=Dayboard icon in the top bar
+Description=Daytodo icon in the top bar
 PartOf=graphical-session.target
 After=graphical-session.target
 

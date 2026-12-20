@@ -11,7 +11,7 @@ use iced::{Center, Element, Fill};
 pub const ABOUT_NOTIFICATIONS: &str = if cfg!(target_os = "linux") {
     "Show desktop notifications, also while this window is closed."
 } else {
-    "Show desktop notifications while Dayboard is open."
+    "Show desktop notifications while Daytodo is open."
 };
 /// What to try when the test notification did not show.
 const NOT_SEEN: &str = if cfg!(target_os = "linux") {

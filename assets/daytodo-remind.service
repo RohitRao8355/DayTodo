@@ -1,5 +1,5 @@
 [Unit]
-Description=Show Dayboard reminders and review requests
+Description=Show Daytodo reminders and review requests
 
 [Service]
 Type=oneshot

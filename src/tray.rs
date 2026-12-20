@@ -54,7 +54,7 @@ impl Icon {
             if !alone.is_ok_and(|status| status.success())
                 && let Err(error) = Command::new(&program).args(argument).status()
             {
-                eprintln!("dayboard: the window could not be opened: {error}");
+                eprintln!("daytodo: the window could not be opened: {error}");
             }
         });
     }
@@ -87,11 +87,11 @@ fn item(label: &str, act: fn(&mut Icon)) -> MenuItem<Icon> {
 
 impl ksni::Tray for Icon {
     fn id(&self) -> String {
-        "dayboard".into()
+        "daytodo".into()
     }
 
     fn title(&self) -> String {
-        "Dayboard".into()
+        "Daytodo".into()
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -115,7 +115,7 @@ impl ksni::Tray for Icon {
             }
             .into(),
             MenuItem::Separator,
-            item("Open Dayboard", |icon| icon.launch(None)),
+            item("Open Daytodo", |icon| icon.launch(None)),
             item("New task", |icon| icon.launch(Some("--new-task"))),
             MenuItem::Separator,
             item("Hide this icon until next login", |_| std::process::exit(0)),

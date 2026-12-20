@@ -1,5 +1,5 @@
 [Unit]
-Description=Check for Dayboard reminders every minute
+Description=Check for Daytodo reminders every minute
 
 [Timer]
 OnCalendar=minutely

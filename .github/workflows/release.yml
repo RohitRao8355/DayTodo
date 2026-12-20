@@ -1,4 +1,4 @@
-# Tests and packs Dayboard for each system. A version tag such as v0.1.0 also
+# Tests and packs Daytodo for each system. A version tag such as v0.1.0 also
 # publishes the files as a release; a manual run only builds them.
 name: Release
 on:
@@ -40,16 +40,16 @@ jobs:
           cargo build --release --locked
           packaging/linux.sh
           sudo apt-get update
-          sudo apt-get install -y ./dist/dayboard-ubuntu-amd64.deb
-          dayboard --remind
+          sudo apt-get install -y ./dist/daytodo-ubuntu-amd64.deb
+          daytodo --remind
       - name: Pack for Mac
         if: matrix.name == 'mac'
         run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
           packaging/macos.sh
-          hdiutil attach dist/Dayboard-mac.dmg -mountpoint /tmp/dayboard-disk
-          /tmp/dayboard-disk/Dayboard.app/Contents/MacOS/dayboard --remind
+          hdiutil attach dist/Daytodo-mac.dmg -mountpoint /tmp/daytodo-disk
+          /tmp/daytodo-disk/Daytodo.app/Contents/MacOS/daytodo --remind
       - name: Pack for Windows
         if: matrix.name == 'windows'
         env:
@@ -58,8 +58,8 @@ jobs:
         run: |
           cargo build --release --locked
           mkdir -p dist
-          cp target/release/dayboard.exe dist/Dayboard-windows.exe
-          dist/Dayboard-windows.exe --remind
+          cp target/release/daytodo.exe dist/Daytodo-windows.exe
+          dist/Daytodo-windows.exe --remind
 
       - uses: actions/upload-artifact@v7
         with:
@@ -81,8 +81,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - run: cd dist && sha256sum Dayboard* dayboard* > SHA256SUMS.txt
+      - run: cd dist && sha256sum Daytodo* daytodo* > SHA256SUMS.txt
       - run: >
           gh release create "$GITHUB_REF_NAME" dist/*
-          --title "Dayboard ${GITHUB_REF_NAME#v}"
+          --title "Daytodo ${GITHUB_REF_NAME#v}"
           --notes-file docs/release-notes.md --verify-tag
