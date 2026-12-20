@@ -4,8 +4,6 @@ A day planner for the desktop, written in Rust with [Iced](https://iced.rs).
 Month, week and day views, tasks with projects, priorities and repeats, and calendar
 events. Everything is stored locally in SQLite.
 
-![The Team page: merge requests to review, work and 1:1 items](docs/team.png)
-
 **Watch the one-minute tour** (with sound): what the Team page, 1:1 agenda,
 weekly report, hour planning, search and typed dates do.
 
