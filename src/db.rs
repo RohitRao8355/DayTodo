@@ -1,0 +1,760 @@
+//! SQLite storage. Dates are ISO text, times are "HH:MM".
+
+use crate::gitlab::{Fetched, Review};
+use crate::model::*;
+use crate::style::Look;
+use chrono::{NaiveDate, NaiveTime};
+use rusqlite::{Connection, OptionalExtension, Result, Row, params, types::Type};
+use std::path::{Path, PathBuf};
+
+pub struct Db {
+    conn: Connection,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE projects (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL
+);
+CREATE TABLE tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    date TEXT NOT NULL,
+    anchor TEXT NOT NULL,
+    project INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+    priority INTEGER NOT NULL,
+    repeat INTEGER NOT NULL,
+    done INTEGER NOT NULL,
+    next INTEGER REFERENCES tasks(id) ON DELETE SET NULL
+);
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    date TEXT NOT NULL,
+    start TEXT,
+    end TEXT,
+    repeat INTEGER NOT NULL
+);
+PRAGMA user_version = 1;
+";
+
+/// Version 2 adds the team. Versions are applied in order and never edited.
+const SCHEMA_TEAM: &str = "
+CREATE TABLE members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL
+);
+CREATE TABLE work (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    member INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    due TEXT NOT NULL,
+    first_due TEXT NOT NULL,
+    blocker TEXT,
+    blocked_since TEXT
+);
+CREATE TABLE actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    member INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    mine INTEGER NOT NULL,
+    due TEXT NOT NULL,
+    done INTEGER NOT NULL
+);
+PRAGMA user_version = 2;
+";
+
+const SCHEMA_CONTACT: &str = "
+ALTER TABLE members ADD COLUMN contact TEXT NOT NULL DEFAULT '';
+PRAGMA user_version = 3;
+";
+
+const SCHEMA_REMINDERS: &str = "
+ALTER TABLE tasks ADD COLUMN time TEXT;
+ALTER TABLE tasks ADD COLUMN remind INTEGER;
+ALTER TABLE events ADD COLUMN remind INTEGER;
+ALTER TABLE work ADD COLUMN time TEXT;
+ALTER TABLE work ADD COLUMN remind INTEGER;
+ALTER TABLE actions ADD COLUMN time TEXT;
+ALTER TABLE actions ADD COLUMN remind INTEGER;
+CREATE TABLE reminded (key TEXT PRIMARY KEY, at TEXT NOT NULL);
+PRAGMA user_version = 4;
+";
+
+const SCHEMA_REVIEWS: &str = "
+CREATE TABLE review_seen (url TEXT PRIMARY KEY, member INTEGER NOT NULL);
+CREATE TABLE review_known (account TEXT PRIMARY KEY);
+CREATE TABLE review_check (at INTEGER NOT NULL);
+INSERT INTO review_check VALUES (0);
+PRAGMA user_version = 5;
+";
+
+const SCHEMA_SETTINGS: &str = "
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+PRAGMA user_version = 6;
+";
+
+/// Normally `~/.local/share/dayboard/dayboard.db` on Linux.
+pub fn default_path() -> Option<PathBuf> {
+    Some(crate::paths::data()?.join("dayboard.db"))
+}
+
+impl Db {
+    pub fn open(path: &Path) -> std::result::Result<Self, String> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        Connection::open(path)
+            .and_then(Self::init)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    #[cfg(test)]
+    pub fn memory() -> Self {
+        Self::init(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    fn init(mut conn: Connection) -> Result<Self> {
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // The window and the reminder timer may open the file together, so take
+        // the write lock before looking at the version.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            tx.execute_batch(SCHEMA)?;
+        }
+        if version < 2 {
+            tx.execute_batch(SCHEMA_TEAM)?;
+        }
+        if version < 3 {
+            tx.execute_batch(SCHEMA_CONTACT)?;
+        }
+        if version < 4 {
+            tx.execute_batch(SCHEMA_REMINDERS)?;
+        }
+        if version < 5 {
+            tx.execute_batch(SCHEMA_REVIEWS)?;
+        }
+        if version < 6 {
+            tx.execute_batch(SCHEMA_SETTINGS)?;
+        }
+        tx.commit()?;
+        Ok(Self { conn })
+    }
+
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        self.conn
+            .prepare("SELECT id, name FROM projects ORDER BY id")?
+            .query_map([], |r| {
+                Ok(Project {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn tasks(&self) -> Result<Vec<Task>> {
+        self.conn
+            .prepare(
+                "SELECT id, title, date, anchor, project, priority, repeat, done, next, time, remind
+                 FROM tasks ORDER BY done, priority DESC, id",
+            )?
+            .query_map([], |r| {
+                Ok(Task {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    date: parsed(r, 2)?,
+                    anchor: parsed(r, 3)?,
+                    project: r.get(4)?,
+                    priority: Priority::from_code(r.get(5)?),
+                    repeat: Repeat::from_code(r.get(6)?, parsed(r, 3)?),
+                    done: r.get(7)?,
+                    next: r.get(8)?,
+                    alarm: alarm(r, 9)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn events(&self) -> Result<Vec<Event>> {
+        self.conn
+            .prepare(
+                "SELECT id, title, date, start, end, repeat, remind
+                 FROM events ORDER BY start IS NOT NULL, start, id",
+            )?
+            .query_map([], |r| {
+                let timed = r.get::<_, Option<String>>(3)?.is_some();
+                Ok(Event {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    date: parsed(r, 2)?,
+                    time: if timed {
+                        Some((parsed_time(r, 3)?, parsed_time(r, 4)?))
+                    } else {
+                        None
+                    },
+                    repeat: Repeat::from_code(r.get(5)?, parsed(r, 2)?),
+                    remind: r.get(6)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn add_project(&self, name: &str) -> Result<i64> {
+        self.conn
+            .execute("INSERT INTO projects (name) VALUES (?1)", [name])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Tasks in the project are kept, without a project.
+    pub fn delete_project(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM projects WHERE id = ?1", [id])
+            .map(drop)
+    }
+
+    /// Inserts when `id` is 0, otherwise writes the row with that id
+    /// (recreating it if it was deleted, which is what undo needs).
+    pub fn save_task(&self, t: &Task) -> Result<i64> {
+        insert_task(&self.conn, t)
+    }
+
+    pub fn delete_task(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM tasks WHERE id = ?1", [id])
+            .map(drop)
+    }
+
+    /// Marks a task done and, if it repeats, schedules the next occurrence
+    /// after both its own date and `today`.
+    pub fn complete(&mut self, task: &Task, today: NaiveDate) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let next = match task.repeat.next_after(task.anchor, task.date.max(today)) {
+            Some(date) => Some(insert_task(
+                &tx,
+                &Task {
+                    id: 0,
+                    date,
+                    done: false,
+                    next: None,
+                    ..task.clone()
+                },
+            )?),
+            None => None,
+        };
+        tx.execute(
+            "UPDATE tasks SET done = 1, next = ?2 WHERE id = ?1",
+            params![task.id, next],
+        )?;
+        tx.commit()
+    }
+
+    /// Reopens a task and withdraws the occurrence that completing it
+    /// created, unless that one is already done.
+    pub fn reopen(&mut self, task: &Task) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        if let Some(next) = task.next {
+            tx.execute("DELETE FROM tasks WHERE id = ?1 AND done = 0", [next])?;
+        }
+        tx.execute(
+            "UPDATE tasks SET done = 0, next = NULL WHERE id = ?1",
+            [task.id],
+        )?;
+        tx.commit()
+    }
+
+    pub fn move_task(&self, id: i64, date: NaiveDate) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE tasks SET date = ?2 WHERE id = ?1",
+                params![id, date.to_string()],
+            )
+            .map(drop)
+    }
+
+    pub fn move_overdue(&self, project: Option<i64>, today: NaiveDate) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE tasks SET date = ?1
+                 WHERE done = 0 AND date < ?1 AND (?2 IS NULL OR project = ?2)",
+                params![today.to_string(), project],
+            )
+            .map(drop)
+    }
+
+    pub fn save_event(&self, e: &Event) -> Result<i64> {
+        let time = |t: NaiveTime| t.format("%H:%M").to_string();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO events (id, title, date, start, end, repeat, remind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                (e.id != 0).then_some(e.id),
+                e.title,
+                e.date.to_string(),
+                e.time.map(|t| time(t.0)),
+                e.time.map(|t| time(t.1)),
+                e.repeat.code(),
+                e.remind,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn delete_event(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM events WHERE id = ?1", [id])
+            .map(drop)
+    }
+
+    pub fn look(&self) -> Result<Look> {
+        let name = setting(&self.conn, "theme")?;
+        Ok(name.and_then(|n| Look::from_name(&n)).unwrap_or_default())
+    }
+
+    pub fn save_look(&self, look: Look) -> Result<()> {
+        set(&self.conn, "theme", look.name())
+    }
+
+    /// Everything is on until switched off.
+    pub fn notify(&self) -> Result<Notify> {
+        let on = |key| -> Result<bool> { Ok(setting(&self.conn, key)?.as_deref() != Some("off")) };
+        Ok(Notify {
+            on: on("notify")?,
+            deadlines: on("notify_deadlines")?,
+            reviews: on("notify_reviews")?,
+        })
+    }
+
+    pub fn save_notify(&mut self, notify: Notify) -> Result<()> {
+        let before = self.notify()?;
+        let tx = self.conn.transaction()?;
+        for (key, on) in [
+            ("notify", notify.on),
+            ("notify_deadlines", notify.deadlines),
+            ("notify_reviews", notify.reviews),
+        ] {
+            set(&tx, key, if on { "on" } else { "off" })?;
+        }
+        if notify.wants_reviews() && !before.wants_reviews() {
+            // Requests that came in meanwhile are noted quietly at the next
+            // check, which is due right away, instead of arriving all at once.
+            tx.execute("DELETE FROM review_known", [])?;
+            tx.execute("UPDATE review_check SET at = 0", [])?;
+        }
+        tx.commit()
+    }
+
+    /// True for the first caller only.
+    pub fn claim_reminder(&self, key: &str, now: chrono::NaiveDateTime) -> Result<bool> {
+        let old = now - chrono::TimeDelta::days(7);
+        self.conn
+            .execute("DELETE FROM reminded WHERE at < ?1", [old.to_string()])?;
+        let added = self.conn.execute(
+            "INSERT OR IGNORE INTO reminded (key, at) VALUES (?1, ?2)",
+            [key, &now.to_string()],
+        )?;
+        Ok(added == 1)
+    }
+
+    pub fn release_reminder(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM reminded WHERE key = ?1", [key])
+            .map(drop)
+    }
+
+    /// True if the last background look at GitLab was at least `seconds` ago,
+    /// and then counts this as the latest one.
+    pub fn claim_review_check(&self, now: i64, seconds: i64) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE review_check SET at = ?1 WHERE at <= ?1 - ?2 OR at > ?1",
+            [now, seconds],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Records what is waiting and returns the requests that are new. An
+    /// account's first look returns nothing, so old requests do not all arrive
+    /// at once. One that was reviewed is forgotten, and so is new if it returns.
+    pub fn new_reviews(&mut self, server: &str, fetched: &Fetched) -> Result<Vec<Review>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut new = Vec::new();
+        for (member, account) in &fetched.accounts {
+            let Ok(account) = account else { continue };
+            // Drafts count from the moment they are ready.
+            let waiting: Vec<_> = fetched
+                .reviews
+                .iter()
+                .filter(|r| r.member == *member && !r.draft)
+                .collect();
+            let seen: Vec<String> = tx
+                .prepare("SELECT url FROM review_seen WHERE member = ?1")?
+                .query_map([member], |r| r.get(0))?
+                .collect::<Result<_>>()?;
+            for url in seen
+                .iter()
+                .filter(|u| !waiting.iter().any(|r| r.url == **u))
+            {
+                tx.execute("DELETE FROM review_seen WHERE url = ?1", [url])?;
+            }
+            let first_look = tx.execute(
+                "INSERT OR IGNORE INTO review_known (account) VALUES (?1)",
+                [format!("{member} {account} {server}")],
+            )? == 1;
+            for review in waiting {
+                let added = tx.execute(
+                    "INSERT OR IGNORE INTO review_seen (url, member) VALUES (?1, ?2)",
+                    params![review.url, member],
+                )? == 1;
+                if added && !first_look {
+                    new.push(review.clone());
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(new)
+    }
+
+    pub fn forget_review(&self, url: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM review_seen WHERE url = ?1", [url])
+            .map(drop)
+    }
+
+    // ---- Team ----
+
+    pub fn members(&self) -> Result<Vec<Member>> {
+        self.conn
+            .prepare("SELECT id, name, contact FROM members ORDER BY id")?
+            .query_map([], |r| {
+                Ok(Member {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    contact: r.get(2)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn work(&self) -> Result<Vec<Work>> {
+        self.conn
+            .prepare(
+                "SELECT id, member, title, status, due, first_due, blocker, blocked_since, time, remind
+                 FROM work ORDER BY due, id",
+            )?
+            .query_map([], |r| {
+                let blocker: Option<String> = r.get(6)?;
+                Ok(Work {
+                    id: r.get(0)?,
+                    member: r.get(1)?,
+                    title: r.get(2)?,
+                    status: Status::from_code(r.get(3)?),
+                    due: parsed(r, 4)?,
+                    first_due: parsed(r, 5)?,
+                    blocker: match blocker {
+                        Some(reason) => Some((reason, parsed(r, 7)?)),
+                        None => None,
+                    },
+                    alarm: alarm(r, 8)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn actions(&self) -> Result<Vec<Action>> {
+        self.conn
+            .prepare("SELECT id, member, title, mine, due, done, time, remind FROM actions ORDER BY due, id")?
+            .query_map([], |r| {
+                Ok(Action {
+                    id: r.get(0)?,
+                    member: r.get(1)?,
+                    title: r.get(2)?,
+                    mine: r.get(3)?,
+                    due: parsed(r, 4)?,
+                    done: r.get(5)?,
+                    alarm: alarm(r, 6)?,
+                })
+            })?
+            .collect()
+    }
+
+    /// Updates in place: replacing the row would delete the member's items.
+    pub fn save_member(&self, m: &Member) -> Result<i64> {
+        self.conn.query_row(
+            "INSERT INTO members (id, name, contact) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, contact = excluded.contact
+             RETURNING id",
+            params![(m.id != 0).then_some(m.id), m.name, m.contact],
+            |r| r.get(0),
+        )
+    }
+
+    /// Also deletes the member's work and action items.
+    pub fn delete_member(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM members WHERE id = ?1", [id])
+            .map(drop)
+    }
+
+    pub fn save_work(&self, w: &Work) -> Result<i64> {
+        let (reason, since) = w.blocker.clone().unzip();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO work
+                (id, member, title, status, due, first_due, blocker, blocked_since, time, remind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                (w.id != 0).then_some(w.id),
+                w.member,
+                w.title,
+                w.status.code(),
+                w.due.to_string(),
+                w.first_due.to_string(),
+                reason,
+                since.map(|d| d.to_string()),
+                time_text(w.alarm.time),
+                w.alarm.remind,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn delete_work(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM work WHERE id = ?1", [id])
+            .map(drop)
+    }
+
+    pub fn save_action(&self, a: &Action) -> Result<i64> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO actions (id, member, title, mine, due, done, time, remind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                (a.id != 0).then_some(a.id),
+                a.member,
+                a.title,
+                a.mine,
+                a.due.to_string(),
+                a.done,
+                time_text(a.alarm.time),
+                a.alarm.remind,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn delete_action(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM actions WHERE id = ?1", [id])
+            .map(drop)
+    }
+}
+
+fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+        r.get(0)
+    })
+    .optional()
+}
+
+fn set(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+        [key, value],
+    )
+    .map(drop)
+}
+
+fn alarm(row: &Row, index: usize) -> Result<Alarm> {
+    let timed = row.get::<_, Option<String>>(index)?.is_some();
+    Ok(Alarm {
+        time: if timed {
+            Some(parsed_time(row, index)?)
+        } else {
+            None
+        },
+        remind: row.get(index + 1)?,
+    })
+}
+
+fn time_text(time: Option<NaiveTime>) -> Option<String> {
+    time.map(|t| t.format("%H:%M").to_string())
+}
+
+// An upsert rather than INSERT OR REPLACE: replacing deletes the old row
+// first, which would clear other tasks' `next` links to it.
+fn insert_task(conn: &Connection, t: &Task) -> Result<i64> {
+    conn.query_row(
+        "INSERT INTO tasks (id, title, date, anchor, project, priority, repeat, done, next, time, remind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title, date = excluded.date, anchor = excluded.anchor,
+            project = excluded.project, priority = excluded.priority,
+            repeat = excluded.repeat, done = excluded.done, next = excluded.next,
+            time = excluded.time, remind = excluded.remind
+         RETURNING id",
+        params![
+            (t.id != 0).then_some(t.id),
+            t.title,
+            t.date.to_string(),
+            t.anchor.to_string(),
+            t.project,
+            t.priority.code(),
+            t.repeat.code(),
+            t.done,
+            t.next,
+            time_text(t.alarm.time),
+            t.alarm.remind,
+        ],
+        |r| r.get(0),
+    )
+}
+
+fn parsed(row: &Row, index: usize) -> Result<NaiveDate> {
+    let text: String = row.get(index)?;
+    text.parse()
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(e)))
+}
+
+fn parsed_time(row: &Row, index: usize) -> Result<NaiveTime> {
+    let text: String = row.get(index)?;
+    NaiveTime::parse_from_str(&text, "%H:%M")
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> NaiveDate {
+        s.parse().unwrap()
+    }
+
+    fn task(title: &str, date: &str, repeat: Repeat) -> Task {
+        Task {
+            id: 0,
+            title: title.into(),
+            date: d(date),
+            anchor: d(date),
+            project: None,
+            priority: Priority::None,
+            repeat,
+            done: false,
+            next: None,
+            alarm: Alarm::default(),
+        }
+    }
+
+    #[test]
+    fn completing_a_late_recurring_task_skips_to_the_future_and_undoes() {
+        let mut db = Db::memory();
+        db.save_task(&task(
+            "Track",
+            "2026-12-04",
+            Repeat::Weekly(DaySet::only(chrono::Weekday::Fri)),
+        ))
+        .unwrap();
+        let today = d("2026-12-20");
+
+        db.complete(&db.tasks().unwrap()[0], today).unwrap();
+        let tasks = db.tasks().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!((tasks[0].date, tasks[0].done), (d("2026-12-25"), false));
+        assert!(tasks[1].done);
+
+        db.reopen(&tasks[1]).unwrap();
+        let tasks = db.tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!((tasks[0].date, tasks[0].done), (d("2026-12-04"), false));
+    }
+
+    #[test]
+    fn moving_one_occurrence_keeps_the_schedule() {
+        let mut db = Db::memory();
+        let id = db
+            .save_task(&task(
+                "Friday review",
+                "2026-12-18",
+                Repeat::Weekly(DaySet::only(chrono::Weekday::Fri)),
+            ))
+            .unwrap();
+        db.move_task(id, d("2026-12-20")).unwrap();
+        db.complete(&db.tasks().unwrap()[0], d("2026-12-20"))
+            .unwrap();
+        assert_eq!(db.tasks().unwrap()[0].date, d("2026-12-25"));
+    }
+
+    #[test]
+    fn deleting_a_project_keeps_its_tasks() {
+        let db = Db::memory();
+        let project = db.add_project("Work").unwrap();
+        db.save_task(&Task {
+            project: Some(project),
+            ..task("Keep me", "2026-12-20", Repeat::Never)
+        })
+        .unwrap();
+        db.delete_project(project).unwrap();
+        assert_eq!(db.tasks().unwrap()[0].project, None);
+    }
+
+    #[test]
+    fn a_version_1_database_gains_the_team_and_keeps_its_tasks() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO tasks (title, date, anchor, priority, repeat, done)
+             VALUES ('Old task', '2026-12-18', '2026-12-18', 0, 0, 0)",
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        assert_eq!(db.tasks().unwrap()[0].title, "Old task");
+        db.save_member(&Member {
+            id: 0,
+            name: "Maya".into(),
+            contact: "maya@example.com".into(),
+        })
+        .unwrap();
+
+        // Opening again must not try to create the tables twice.
+        let db = Db::init(db.conn).unwrap();
+        assert_eq!(db.members().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_version_2_database_keeps_its_team() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(SCHEMA_TEAM).unwrap();
+        conn.execute_batch("INSERT INTO members (name) VALUES ('Asha')")
+            .unwrap();
+        let members = Db::init(conn).unwrap().members().unwrap();
+        assert_eq!((&*members[0].name, &*members[0].contact), ("Asha", ""));
+    }
+
+    #[test]
+    fn data_survives_reopening_the_file() {
+        let dir = std::env::temp_dir().join(format!("dayboard-test-{}", std::process::id()));
+        let path = dir.join("nested/test.db");
+        let event = Event {
+            id: 0,
+            title: "Standup".into(),
+            date: d("2026-12-18"),
+            time: Some((parse_time("11").unwrap(), parse_time("12").unwrap())),
+            repeat: Repeat::WEEKDAYS,
+            remind: Some(15),
+        };
+        {
+            let db = Db::open(&path).unwrap();
+            db.save_event(&event).unwrap();
+            db.save_task(&task("Persist", "2026-12-20", Repeat::Monthly))
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.events().unwrap(), [Event { id: 1, ..event }]);
+        assert_eq!(db.tasks().unwrap()[0].title, "Persist");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

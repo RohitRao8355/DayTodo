@@ -1,0 +1,9 @@
+[Unit]
+Description=Show Dayboard reminders and review requests
+
+[Service]
+Type=oneshot
+ExecStart="@BIN@" --remind
+# Keeps a line per minute out of the system log; errors still show.
+SyslogLevel=warning
+LogLevelMax=warning

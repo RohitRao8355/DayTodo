@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for Dayboard reminders every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

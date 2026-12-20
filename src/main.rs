@@ -1,0 +1,83 @@
+// No console window behind the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+mod db;
+mod gitlab;
+mod link;
+mod model;
+mod paths;
+mod reminders;
+mod settings;
+mod style;
+mod team;
+#[cfg(target_os = "linux")]
+mod tray;
+mod view;
+
+use link::Request;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let Some(path) = db::default_path() else {
+        eprintln!("dayboard: no folder was found to save tasks in; is HOME set?");
+        return ExitCode::FAILURE;
+    };
+    let argument = std::env::args().nth(1);
+    // What the background timer runs.
+    if argument.as_deref() == Some("--remind") {
+        return finish(reminders::check(&path, gitlab::default_path().as_deref()));
+    }
+    #[cfg(target_os = "linux")]
+    if argument.as_deref() == Some("--tray") {
+        return finish(tray::run(&path));
+    }
+    let request = match argument.as_deref() {
+        Some("--new-task") => Request::NewTask,
+        _ => Request::Show,
+    };
+    let socket = link::path(&path);
+    if link::send(&socket, request) {
+        return ExitCode::SUCCESS;
+    }
+    // Report storage problems here, before a window exists.
+    if let Err(error) = db::Db::open(&path) {
+        eprintln!("dayboard: could not open the task database: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    let boot = move || {
+        let db = db::Db::open(&path).expect("the database opened a moment ago");
+        let mut app = app::App::new(db, chrono::Local::now().date_naive());
+        app.reminders = Some(path.clone());
+        app.socket = Some(socket.clone());
+        let (mut app, connect) = app.connect(gitlab::default_path());
+        let open = app.update(app::Message::Asked(request));
+        (app, iced::Task::batch([open, connect]))
+    };
+    // A daemon may swap its window for a new one; it ends when that is closed.
+    let result = iced::daemon(boot, app::App::update, view)
+        .title(|_: &app::App, _| "Dayboard".to_owned())
+        .theme(|app: &app::App, _| style::theme(app.look))
+        .subscription(app::App::subscription)
+        .font(style::REGULAR_FILE)
+        .font(style::BOLD_FILE)
+        .default_font(style::FONT)
+        .antialiasing(true)
+        .run();
+    finish(result.map_err(|e| e.to_string()))
+}
+
+fn view(app: &app::App, _: iced::window::Id) -> iced::Element<'_, app::Message> {
+    app.view()
+}
+
+fn finish(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("dayboard: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

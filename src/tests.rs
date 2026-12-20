@@ -1,0 +1,1117 @@
+//! Drives the real interface headlessly: clicks, typing and dragging.
+
+use super::*;
+use crate::style;
+use iced::{Settings, Size};
+use iced_test::{Simulator, simulator};
+
+const SIZE: Size = Size::new(1320.0, 840.0);
+
+fn d(s: &str) -> NaiveDate {
+    s.parse().unwrap()
+}
+
+fn empty() -> App {
+    App::new(Db::memory(), d("2026-12-20"))
+}
+
+fn add(app: &mut App, title: &str, date: &str, change: impl FnOnce(&mut Task)) {
+    let mut task = Task {
+        id: 0,
+        title: title.into(),
+        date: d(date),
+        anchor: d(date),
+        project: None,
+        priority: Priority::None,
+        repeat: Repeat::Never,
+        done: false,
+        next: None,
+        alarm: Alarm::default(),
+    };
+    change(&mut task);
+    app.db.save_task(&task).unwrap();
+    app.reload();
+}
+
+/// Runs an interaction against the current screen and applies its messages.
+fn ui(app: &mut App, act: impl FnOnce(&mut Simulator<'_, Message>)) {
+    let messages: Vec<_> = {
+        let settings = Settings {
+            default_font: style::FONT,
+            fonts: vec![style::REGULAR_FILE.into(), style::BOLD_FILE.into()],
+            ..Settings::default()
+        };
+        let mut ui = Simulator::with_size(settings, SIZE, app.view());
+        act(&mut ui);
+        ui.into_messages().collect()
+    };
+    for message in messages {
+        let _ = app.update(message);
+    }
+}
+
+fn click(app: &mut App, label: &str) {
+    ui(app, |ui| {
+        ui.click(label)
+            .unwrap_or_else(|e| panic!("click {label:?}: {e}"));
+    });
+}
+
+fn find(app: &App, title: &str) -> Task {
+    app.tasks
+        .iter()
+        .find(|t| t.title == title)
+        .unwrap_or_else(|| panic!("no task {title:?}"))
+        .clone()
+}
+
+/// Presses on a task's title, moves in two steps, and lets go.
+fn drag(app: &mut App, title: &str, to: Point) {
+    let id = find(app, title).id;
+    ui(app, |ui| {
+        let target = ui.find(title).unwrap();
+        ui.point_at(target.visible_bounds().unwrap().center());
+        ui.simulate([UiEvent::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        ))]);
+    });
+    assert_eq!(app.drag.as_ref().map(|d| d.task), Some(id));
+    let _ = app.update(Message::PointerMoved(Point::ORIGIN));
+    let _ = app.update(Message::PointerMoved(to));
+    // The floating card is now on top and must not block the day beneath it.
+    ui(app, |ui| {
+        ui.point_at(to);
+        ui.simulate([UiEvent::Mouse(mouse::Event::CursorMoved { position: to })]);
+    });
+}
+
+#[test]
+fn add_a_task_by_typing() {
+    let mut app = empty();
+    click(&mut app, "New task");
+    assert!(app.editor.is_some());
+    click(&mut app, "Add task");
+    assert_eq!(app.editor.as_ref().unwrap().error, Some("Enter a title."));
+
+    ui(&mut app, |ui| {
+        ui.click(iced_test::selector::id(TITLE_INPUT)).unwrap();
+        ui.typewrite("B");
+    });
+    assert_eq!(app.editor.as_ref().unwrap().title, "B");
+    let _ = app.update(Message::Title("Buy milk".into()));
+    click(&mut app, "Tomorrow");
+    click(&mut app, "High");
+    click(&mut app, "Weekly");
+    click(&mut app, "Add task");
+
+    assert!(app.editor.is_none());
+    let task = find(&app, "Buy milk");
+    assert_eq!(task.date, d("2026-12-21"));
+    assert_eq!(task.priority, Priority::High);
+    // Monday, because the date is a Monday.
+    assert_eq!(task.repeat.to_string(), "Every Mon");
+}
+
+#[test]
+fn drag_between_days_in_both_views() {
+    let mut app = empty();
+    add(&mut app, "Move me", "2026-12-16", |_| ());
+    app.mode = Mode::Week;
+
+    // Far right column is Sunday the 20th.
+    drag(&mut app, "Move me", Point::new(1250.0, 500.0));
+    assert_eq!(app.drag.as_ref().unwrap().over, Some(d("2026-12-20")));
+    let _ = app.update(Message::Released);
+    assert_eq!(find(&app, "Move me").date, d("2026-12-20"));
+
+    // Bottom left of the month grid is Monday the 28th.
+    app.mode = Mode::Month;
+    drag(&mut app, "Move me", Point::new(300.0, 780.0));
+    let _ = app.update(Message::Released);
+    assert_eq!(find(&app, "Move me").date, d("2026-12-28"));
+    assert!(app.drag.is_none() && app.editor.is_none());
+}
+
+#[test]
+fn dropping_outside_or_pressing_escape_cancels() {
+    let mut app = empty();
+    add(&mut app, "Stay", "2026-12-16", |_| ());
+    app.mode = Mode::Week;
+    drag(&mut app, "Stay", Point::new(100.0, 400.0));
+    let _ = app.update(Message::Released);
+    assert_eq!(find(&app, "Stay").date, d("2026-12-16"));
+
+    drag(&mut app, "Stay", Point::new(1250.0, 500.0));
+    let _ = app.update(Message::Escape);
+    let _ = app.update(Message::Released);
+    assert_eq!(find(&app, "Stay").date, d("2026-12-16"));
+}
+
+#[test]
+fn click_opens_then_delete_and_undo() {
+    let mut app = empty();
+    add(&mut app, "Oops", "2026-12-20", |_| ());
+    let before = find(&app, "Oops");
+    click(&mut app, "Oops");
+    let _ = app.update(Message::Released);
+    click(&mut app, "Delete task");
+    assert!(app.tasks.is_empty());
+    click(&mut app, "Undo");
+    assert_eq!(find(&app, "Oops"), before);
+}
+
+#[test]
+fn overdue_tasks_can_be_moved_one_at_a_time_or_together() {
+    let mut app = empty();
+    for title in ["One", "Two", "Three"] {
+        add(&mut app, title, "2026-12-01", |_| ());
+    }
+    add(&mut app, "Finished", "2026-12-01", |t| t.done = true);
+    click(&mut app, "Overdue");
+    assert_eq!(app.mode, Mode::Week);
+
+    click(&mut app, "Do today");
+    assert_eq!(app.overdue().len(), 2);
+    click(&mut app, "Do all today");
+    assert!(app.overdue().is_empty());
+    assert_eq!(app.tasks_on(app.today).count(), 3);
+    assert_eq!(find(&app, "Finished").date, d("2026-12-01"));
+}
+
+#[test]
+fn clicking_a_date_opens_its_week() {
+    let mut app = empty();
+    click(&mut app, "9");
+    assert_eq!((app.mode, app.focus), (Mode::Week, d("2026-12-09")));
+}
+
+#[test]
+fn day_view_opens_steps_and_adds_events_by_the_hour() {
+    let mut app = empty();
+    app.mode = Mode::Week;
+    click(&mut app, "Friday");
+    assert_eq!((app.mode, app.focus), (Mode::Day, d("2026-12-18")));
+    click(&mut app, "›");
+    assert_eq!(app.focus, d("2026-12-19"));
+
+    click(&mut app, "03:00");
+    let editor = app.editor.as_ref().unwrap();
+    assert_eq!((editor.kind, editor.date), (Kind::Event, d("2026-12-19")));
+    let _ = app.update(Message::Title("Night train".into()));
+    click(&mut app, "Add event");
+    assert_eq!(app.events[0].time.unwrap().0, parse_time("3").unwrap());
+
+    // The event sits above its hour and takes the click.
+    click(&mut app, "Night train");
+    assert_eq!(app.editor.as_ref().unwrap().id, app.events[0].id);
+}
+
+#[test]
+fn switching_to_day_lands_on_today_when_it_is_visible() {
+    let mut app = empty();
+    app.focus = d("2026-12-01");
+    click(&mut app, "Day");
+    assert_eq!(app.focus, app.today);
+    app.mode = Mode::Month;
+    app.focus = d("2027-02-10");
+    click(&mut app, "Day");
+    assert_eq!(app.focus, d("2027-02-01"));
+}
+
+#[test]
+fn choose_which_weekdays_an_event_repeats_on() {
+    let mut app = empty(); // today is a Sunday
+    let _ = app.update(Message::New(Kind::Event, app.today));
+    let _ = app.update(Message::Title("Standup".into()));
+    click(&mut app, "Weekdays");
+    // The editor is drawn over the month grid, whose headings are also "Tue"
+    // and "Thu", so send these two directly.
+    let _ = app.update(Message::RepeatDay(Weekday::Tue));
+    let _ = app.update(Message::RepeatDay(Weekday::Thu));
+    ui(&mut app, |ui| {
+        assert!(ui.find("Starts Monday, 21 December.").is_ok());
+    });
+    click(&mut app, "Add event");
+
+    let days: Vec<_> = (20..=27)
+        .filter(|n| app.events_on(d(&format!("2026-12-{n}"))).count() > 0)
+        .collect();
+    assert_eq!(days, [21, 23, 25]);
+
+    // Reopening shows the same choice.
+    let _ = app.update(Message::EditEvent(app.events[0].id));
+    assert_eq!(
+        app.editor.as_ref().unwrap().repeat.to_string(),
+        "Every Mon, Wed, Fri"
+    );
+}
+
+#[test]
+fn weekday_buttons_can_be_clicked() {
+    let mut app = empty();
+    app.mode = Mode::Day; // no "Tue" heading behind the dialog here
+    let _ = app.update(Message::New(Kind::Task, app.today));
+    click(&mut app, "Weekly");
+    click(&mut app, "Tue");
+    assert_eq!(
+        app.editor.as_ref().unwrap().repeat.to_string(),
+        "Every Tue, Sun"
+    );
+}
+
+#[test]
+fn renaming_a_dragged_occurrence_leaves_it_in_place() {
+    let mut app = empty();
+    add(&mut app, "Review", "2026-12-18", |t| {
+        t.repeat = Repeat::Weekly(DaySet::only(Weekday::Fri));
+        t.date = d("2026-12-20");
+    });
+    let _ = app.update(Message::Press(find(&app, "Review").id));
+    let _ = app.update(Message::Released);
+    let _ = app.update(Message::Title("Weekly review".into()));
+    let _ = app.update(Message::Save);
+    let task = find(&app, "Weekly review");
+    assert_eq!((task.date, task.anchor), (d("2026-12-20"), d("2026-12-18")));
+}
+
+fn add_member(app: &mut App, name: &str) {
+    let _ = app.update(Message::NewMember);
+    let _ = app.update(Message::Title(format!(" {name} ")));
+    let _ = app.update(Message::Contact(format!(
+        "{}@example.com",
+        name.to_lowercase()
+    )));
+    let _ = app.update(Message::Save);
+}
+
+fn with_member(name: &str) -> (App, i64) {
+    let mut app = empty();
+    app.mode = Mode::Team;
+    add_member(&mut app, name);
+    let id = app.member.unwrap();
+    (app, id)
+}
+
+#[test]
+fn track_work_from_start_to_blocked_to_done() {
+    let (mut app, _) = with_member("Maya");
+    click(&mut app, "Add work");
+    let _ = app.update(Message::Title("Login page".into()));
+    click(&mut app, "Tomorrow");
+    // The dialog's own button is the last one drawn with this label.
+    let _ = app.update(Message::Save);
+    assert_eq!(app.work[0].due, d("2026-12-21"));
+
+    click(&mut app, "In review");
+    assert_eq!(app.work[0].status, Status::InReview);
+
+    // Block it, then look three days later.
+    let _ = app.update(Message::EditWork(app.work[0].id));
+    let _ = app.update(Message::Blocker("API access".into()));
+    let _ = app.update(Message::Date(d("2026-12-22")));
+    click(&mut app, "Save changes");
+    app.set_today(d("2026-12-23"));
+    let _ = app.update(Message::EditWork(app.work[0].id));
+    let _ = app.update(Message::Blocker("API access from Ops".into()));
+    let _ = app.update(Message::Save);
+    let work = app.work[0].clone();
+    assert_eq!(work.first_due, d("2026-12-21"));
+    assert_eq!(work.blocker.as_ref().unwrap().1, d("2026-12-20"));
+    ui(&mut app, |ui| {
+        assert!(ui.find("1 blocked, 1 late").is_ok());
+        assert!(
+            ui.find("Blocked for 3 days: API access from Ops").is_ok(),
+            "in the list and on the page"
+        );
+        assert!(ui.find("First due Mon 21 Dec").is_ok());
+    });
+
+    click(&mut app, "Done");
+    ui(&mut app, |ui| {
+        assert!(ui.find("Nothing blocked or late").is_ok());
+        assert!(ui.find("Login page").is_err(), "done work is folded away");
+    });
+    click(&mut app, "Show 1 done");
+    ui(&mut app, |ui| assert!(ui.find("Login page").is_ok()));
+}
+
+#[test]
+fn action_items_record_who_and_can_be_undone() {
+    let (mut app, id) = with_member("Maya");
+    let _ = app.update(Message::NewFor(Kind::Action, id));
+    let _ = app.update(Message::Title("Share testing guide".into()));
+    click(&mut app, "Me");
+    click(&mut app, "Add action item");
+    let action = app.actions[0].clone();
+    assert!(action.mine && !action.done);
+
+    let _ = app.update(Message::ToggleAction(action.id));
+    assert!(app.actions[0].done);
+    let _ = app.update(Message::ToggleAction(action.id));
+
+    click(&mut app, "Share testing guide");
+    click(&mut app, "Delete item");
+    assert!(app.actions.is_empty());
+    click(&mut app, "Undo");
+    assert_eq!(app.actions, [action]);
+}
+
+#[test]
+fn my_action_items_show_in_the_day_view() {
+    let (mut app, member) = with_member("Maya");
+    for (title, mine, due, done) in [
+        ("Share the guide", true, "2026-12-18", false),
+        ("Ask Ops for access", true, "2026-12-20", false),
+        ("Book the next 1:1", true, "2026-12-22", false),
+        ("Sent feedback", true, "2026-12-18", true),
+        ("Read the docs", false, "2026-12-20", false),
+    ] {
+        app.db
+            .save_action(&Action {
+                id: 0,
+                member,
+                title: title.into(),
+                mine,
+                due: d(due),
+                done,
+                alarm: Alarm::default(),
+            })
+            .unwrap();
+    }
+    app.reload();
+    let titles = |app: &App, day: &str| -> Vec<String> {
+        app.my_actions_on(d(day)).map(|a| a.title.clone()).collect()
+    };
+    assert_eq!(
+        titles(&app, "2026-12-20"),
+        ["Share the guide", "Ask Ops for access"]
+    );
+    assert_eq!(
+        titles(&app, "2026-12-18"),
+        ["Share the guide", "Sent feedback"]
+    );
+    assert_eq!(titles(&app, "2026-12-22"), ["Book the next 1:1"]);
+
+    app.mode = Mode::Day;
+    ui(&mut app, |ui| {
+        assert!(ui.find("From your 1:1s").is_ok());
+        assert!(ui.find("1:1 with Maya").is_ok());
+        assert!(ui.find("2 days late").is_ok());
+        assert!(ui.find("Read the docs").is_err(), "theirs, not mine");
+    });
+    click(&mut app, "Ask Ops for access");
+    assert_eq!(app.editor.as_ref().unwrap().kind, Kind::Action);
+    let _ = app.update(Message::CloseEditor);
+
+    app.focus = d("2026-12-21");
+    ui(&mut app, |ui| {
+        assert!(ui.find("From your 1:1s").is_err(), "no empty heading");
+    });
+}
+
+#[test]
+fn current_work_prefers_what_is_under_way() {
+    let (mut app, member) = with_member("Asha");
+    for (title, status, due) in [
+        ("Later", Status::InProgress, "2026-12-30"),
+        ("Sooner", Status::InProgress, "2026-12-28"),
+        ("Not begun", Status::NotStarted, "2026-12-21"),
+        ("Finished", Status::Done, "2026-12-01"),
+    ] {
+        app.db
+            .save_work(&Work {
+                id: 0,
+                member,
+                title: title.into(),
+                status,
+                due: d(due),
+                first_due: d(due),
+                blocker: None,
+                alarm: Alarm::default(),
+            })
+            .unwrap();
+    }
+    app.reload();
+    assert_eq!(app.current_work(member).unwrap().title, "Sooner");
+}
+
+#[test]
+fn removing_a_developer_asks_first_and_takes_only_their_items() {
+    let (mut app, first) = with_member("Asha");
+    let _ = app.update(Message::NewFor(Kind::Work, first));
+    let _ = app.update(Message::Title("Asha's work".into()));
+    let _ = app.update(Message::Save);
+    add_member(&mut app, "Maya");
+    let second = app.member.unwrap();
+    let _ = app.update(Message::NewFor(Kind::Work, second));
+    let _ = app.update(Message::Title("Maya's work".into()));
+    let _ = app.update(Message::Save);
+
+    click(&mut app, "Remove from team");
+    assert_eq!(app.members.len(), 2);
+    click(&mut app, "Remove Maya and 1 item for good");
+    assert_eq!(app.members.len(), 1);
+    assert_eq!(app.member, Some(first));
+    assert_eq!(app.work.len(), 1);
+    assert_eq!(app.work[0].title, "Asha's work");
+}
+
+#[test]
+fn editing_a_developer_keeps_their_items() {
+    let (mut app, id) = with_member("Asha");
+    let _ = app.update(Message::NewFor(Kind::Work, id));
+    let _ = app.update(Message::Title("Orders".into()));
+    let _ = app.update(Message::Save);
+    click(&mut app, "Edit");
+    let _ = app.update(Message::Contact("asha.k".into()));
+    click(&mut app, "Save changes");
+    assert_eq!(app.members[0].contact, "asha.k");
+    assert_eq!(app.members[0].id, id);
+    assert_eq!(app.work.len(), 1);
+}
+
+#[test]
+fn connect_to_gitlab_and_see_what_waits_for_review() {
+    let dir = std::env::temp_dir().join(format!("dayboard-connect-{}", std::process::id()));
+    let path = dir.join("gitlab.json");
+    let (mut app, maya) = with_member("Maya");
+    app = app.connect(Some(path.clone())).0;
+    assert!(!app.fetching, "nothing is sent before connecting");
+
+    let (url, _) = crate::gitlab::tests::server(crate::gitlab::tests::sample);
+    click(&mut app, "Connect GitLab to see merge requests");
+    let _ = app.update(Message::Title(format!("{url}/")));
+    click(&mut app, "Connect");
+    assert!(
+        app.editor.as_ref().unwrap().error.is_some(),
+        "needs a token"
+    );
+    let _ = app.update(Message::Contact("secret".into()));
+    click(&mut app, "Connect");
+    assert!(app.editor.is_none() && app.fetching && path.exists());
+
+    let answer = gitlab::fetch(app.gitlab.as_ref().unwrap(), &app.members);
+    let _ = app.update(Message::Fetched(app.request - 1, Err("old".into())));
+    assert!(app.fetching, "an outdated answer is ignored");
+    let _ = app.update(Message::Fetched(app.request, answer));
+    ui(&mut app, |ui| {
+        assert!(ui.find("1 to review").is_ok());
+        assert!(ui.find("1 merge request to review").is_ok());
+        assert!(ui.find("Login validation").is_ok());
+        assert!(ui.find("Opened 8 Dec").is_ok());
+        assert!(ui.find("Review asked 17 Dec").is_ok());
+        assert!(ui.find("@maya on GitLab").is_ok());
+    });
+
+    // Oldest first until told otherwise, and the choice is remembered.
+    let titles = |app: &App| -> Vec<String> {
+        let sorted = app.sorted_reviews(maya);
+        sorted.iter().map(|r| r.title.clone()).collect()
+    };
+    let mut newer = app.fetched.reviews[0].clone();
+    newer.title = "AB-7: Newer".into();
+    newer.opened += chrono::TimeDelta::hours(1);
+    app.fetched.reviews.insert(0, newer);
+    assert_eq!(titles(&app), ["Login validation", "AB-7: Newer"]);
+    click(&mut app, "Newest");
+    assert_eq!(titles(&app), ["AB-7: Newer", "Login validation"]);
+    ui(&mut app, |ui| assert!(ui.find("AB-7").is_ok()));
+    let saved = Config::load(&path).unwrap().unwrap();
+    assert!(saved.newest_first && saved.token == "secret");
+
+    // Going offline keeps the last answer on screen.
+    let _ = app.update(Message::Fetched(app.request, Err("No network".into())));
+    ui(&mut app, |ui| {
+        assert!(ui.find("No network").is_ok());
+        assert!(ui.find("Login validation").is_ok());
+    });
+
+    // A saved token is never sent to a different address.
+    click(&mut app, "Connection");
+    let _ = app.update(Message::Title("https://other.example.com".into()));
+    click(&mut app, "Save changes");
+    assert!(app.editor.as_ref().unwrap().error.is_some());
+    click(&mut app, "Disconnect");
+    assert!(app.gitlab.is_none() && !path.exists());
+    assert_eq!(
+        app.fetched
+            .reviews
+            .iter()
+            .filter(|r| r.member == maya)
+            .count(),
+        0
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reminders_fire_once_and_again_after_moving() {
+    use crate::reminders::{due, run};
+    let (mut app, member) = with_member("Asha");
+    let at = |s: &str| {
+        format!("2026-12-{s}:00")
+            .parse::<chrono::NaiveDateTime>()
+            .unwrap()
+    };
+    for (kind, title) in [
+        (Kind::Task, "Report"),
+        (Kind::Action, "Guide"),
+        (Kind::Work, "Cart"),
+    ] {
+        let _ = app.update(Message::NewFor(kind, member));
+        let _ = app.update(Message::Title(title.into()));
+        let _ = app.update(Message::Date(d("2026-12-21")));
+        let _ = app.update(Message::Start("17:00".into()));
+        if kind == Kind::Task {
+            click(&mut app, "1 hour");
+        }
+        let _ = app.update(Message::Save);
+        assert!(app.editor.is_none());
+    }
+    let titles = |app: &App, now| -> Vec<String> {
+        due(&app.db, at(now))
+            .unwrap()
+            .into_iter()
+            .map(|r| r.title)
+            .collect()
+    };
+    assert!(titles(&app, "21T15:59").is_empty());
+    assert_eq!(titles(&app, "21T16:00"), ["Report"]);
+    assert_eq!(titles(&app, "21T16:30"), ["Report", "Cart", "Guide"]);
+    assert!(titles(&app, "21T17:15").is_empty(), "too late to help");
+    let bodies: Vec<_> = due(&app.db, at("21T16:30")).unwrap();
+    assert_eq!(bodies[0].body, "Task due at 17:00, in 30 minutes");
+    assert_eq!(bodies[1].body, "Asha: work due at 17:00, in 30 minutes");
+
+    let shown = std::cell::RefCell::new(0);
+    let count = |_: &crate::reminders::Reminder| {
+        *shown.borrow_mut() += 1;
+        Ok(())
+    };
+    // A failure is retried; success is not repeated.
+    assert!(run(&app.db, at("21T16:00"), |_| Err("no desktop".into())).is_err());
+    run(&app.db, at("21T16:00"), count).unwrap();
+    run(&app.db, at("21T16:01"), count).unwrap();
+    assert_eq!(*shown.borrow(), 1);
+    app.db
+        .move_task(find(&app, "Report").id, d("2026-12-22"))
+        .unwrap();
+    run(&app.db, at("22T16:00"), count).unwrap();
+    assert_eq!(*shown.borrow(), 2);
+
+    app.reload();
+    let _ = app.update(Message::Toggle(find(&app, "Report").id));
+    assert!(titles(&app, "22T16:30").is_empty(), "done");
+}
+
+#[test]
+fn repeating_events_remind_for_each_day_even_across_midnight() {
+    let mut app = empty();
+    let _ = app.update(Message::New(Kind::Event, app.today));
+    let _ = app.update(Message::Title("Deploy".into()));
+    let _ = app.update(Message::Start("00:10".into()));
+    let _ = app.update(Message::Repeat(Repeat::Daily));
+    let _ = app.update(Message::Save);
+    let body = |now: &str| {
+        let now = format!("2026-12-{now}:00").parse().unwrap();
+        let due = crate::reminders::due(&app.db, now).unwrap();
+        due.into_iter().map(|r| r.body).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        body("22T23:40"),
+        ["Starts at 00:10 on Wed 23 Dec, in 30 minutes"]
+    );
+    assert_eq!(body("23T00:10"), ["Starts at 00:10, now"]);
+    assert!(body("23T12:00").is_empty());
+}
+
+#[test]
+fn review_requests_are_announced_once_until_asked_again() {
+    use crate::reminders::{Reminder, announce};
+    let (mut app, member) = with_member("Leo");
+    let fetched = |numbers: &[(i32, bool)]| Fetched {
+        accounts: [(member, Ok("leo".into()))].into(),
+        reviews: numbers
+            .iter()
+            .map(|&(n, draft)| crate::gitlab::Review {
+                member,
+                title: format!("Change {n}"),
+                reference: format!("web/app!{n}"),
+                url: format!("https://x/{n}"),
+                draft,
+                opened: chrono::Local::now(),
+                since: d("2026-12-20"),
+            })
+            .collect(),
+    };
+    let mut told = |now: &Fetched| {
+        let shown = std::cell::RefCell::new(Vec::new());
+        announce(&mut app.db, "https://x", now, |r: &Reminder| {
+            shown.borrow_mut().push(r.clone());
+            Ok(())
+        })
+        .unwrap();
+        shown.into_inner()
+    };
+    assert!(
+        told(&fetched(&[(1, false), (2, false)])).is_empty(),
+        "already waiting"
+    );
+    let new = told(&fetched(&[(1, false), (2, false), (3, false), (4, true)]));
+    assert_eq!(new.len(), 1, "not the draft");
+    assert_eq!(new[0].title, "Leo requests your review");
+    assert_eq!(new[0].body, "Change 3\nweb/app!3");
+    let ready = fetched(&[(1, false), (2, false), (3, false), (4, false)]);
+    assert_eq!(told(&ready).len(), 1, "the draft is ready");
+    assert!(told(&ready).is_empty());
+
+    // An account GitLab could not find this time changes nothing.
+    let unknown = Fetched {
+        accounts: [(member, Err("hidden".into()))].into(),
+        reviews: Vec::new(),
+    };
+    assert!(told(&unknown).is_empty());
+    assert!(told(&ready).is_empty());
+
+    // Reviewed, then requested again.
+    told(&fetched(&[(2, false), (3, false), (4, false)]));
+    assert_eq!(told(&ready).len(), 1);
+
+    let more = fetched(&[(1, false), (2, false), (3, false), (4, false), (5, false)]);
+    let failed = announce(
+        &mut app.db,
+        "https://x",
+        &more,
+        |_| Err("no desktop".into()),
+    );
+    assert!(failed.is_err());
+    let retried = app.db.new_reviews("https://x", &more).unwrap();
+    assert_eq!(retried.len(), 1);
+
+    assert!(app.db.claim_review_check(1000, 290).unwrap());
+    assert!(!app.db.claim_review_check(1060, 290).unwrap());
+    assert!(app.db.claim_review_check(1300, 290).unwrap());
+}
+
+#[test]
+fn settings_are_remembered() {
+    let mut app = empty();
+    click(&mut app, "Settings");
+    assert_eq!(app.mode, Mode::Settings);
+    click(&mut app, "Daylight");
+    assert_eq!(
+        (app.look, app.db.look().unwrap()),
+        (Look::Daylight, Look::Daylight)
+    );
+
+    click(&mut app, "Review requests");
+    assert!(app.notify.wants_deadlines() && !app.notify.wants_reviews());
+    // The main switch hides the others and keeps their state.
+    ui(&mut app, |ui| {
+        ui.click(crate::settings::ABOUT_NOTIFICATIONS).unwrap();
+    });
+    assert!(!app.notify.wants_deadlines());
+    ui(&mut app, |ui| assert!(ui.find("Review requests").is_err()));
+
+    let reopened = App::new(std::mem::replace(&mut app.db, Db::memory()), app.today);
+    assert_eq!((reopened.look, reopened.notify), (app.look, app.notify));
+    assert!(reopened.notify.deadlines && !reopened.notify.reviews);
+}
+
+#[test]
+fn review_requests_missed_while_off_do_not_pile_up() {
+    let (mut app, member) = with_member("Leo");
+    let fetched = |count: i32| Fetched {
+        accounts: [(member, Ok("leo".into()))].into(),
+        reviews: (0..count)
+            .map(|n| crate::gitlab::Review {
+                member,
+                title: format!("Change {n}"),
+                reference: format!("web/app!{n}"),
+                url: format!("https://x/{n}"),
+                draft: false,
+                opened: chrono::Local::now(),
+                since: d("2026-12-20"),
+            })
+            .collect(),
+    };
+    let new = |app: &mut App, count| {
+        app.db
+            .new_reviews("https://x", &fetched(count))
+            .unwrap()
+            .len()
+    };
+    assert_eq!((new(&mut app, 1), new(&mut app, 2)), (0, 1));
+    assert!(app.db.claim_review_check(1000, 290).unwrap());
+    let on = app.notify;
+    let _ = app.update(Message::Notify(Notify { on: false, ..on }));
+    let _ = app.update(Message::Notify(on));
+    assert!(
+        app.db.claim_review_check(1001, 290).unwrap(),
+        "checked right away"
+    );
+    assert_eq!(new(&mut app, 5), 0);
+    assert_eq!(new(&mut app, 6), 1);
+    // Switching something else leaves what is known alone.
+    let _ = app.update(Message::Notify(Notify {
+        deadlines: false,
+        ..on
+    }));
+    assert_eq!(new(&mut app, 7), 1);
+}
+
+#[test]
+fn asking_for_a_new_task_keeps_one_being_written() {
+    let mut app = empty();
+    let _ = app.update(Message::Asked(Request::Show));
+    assert!(app.editor.is_none());
+    let _ = app.update(Message::Asked(Request::NewTask));
+    assert_eq!(app.editor.as_ref().unwrap().date, app.today);
+    let _ = app.update(Message::Title("Half written".into()));
+    let _ = app.update(Message::Asked(Request::NewTask));
+    assert_eq!(app.editor.as_ref().unwrap().title, "Half written");
+
+    let (first, second) = (window::Id::unique(), window::Id::unique());
+    let _ = app.update(Message::WindowOpened(first));
+    let _ = app.update(Message::WindowOpened(second));
+    assert_eq!(app.window, Some(second));
+}
+
+#[test]
+fn projects_filter_and_delete() {
+    let mut app = empty();
+    let _ = app.update(Message::NewProjectInput("  Work ".into()));
+    let _ = app.update(Message::AddProject);
+    let work = app.projects[0].id;
+    add(&mut app, "Report", "2026-12-20", |t| t.project = Some(work));
+    add(&mut app, "Laundry", "2026-12-20", |_| ());
+
+    click(&mut app, "Work");
+    assert_eq!(app.tasks_on(app.today).count(), 1);
+    click(&mut app, "Delete project");
+    assert_eq!(app.projects.len(), 1, "needs confirmation");
+    click(&mut app, "Delete project, keep its tasks");
+    assert!(app.projects.is_empty());
+    assert_eq!(app.tasks_on(app.today).count(), 2);
+}
+
+#[test]
+fn event_times_are_checked() {
+    let mut app = empty();
+    let _ = app.update(Message::New(Kind::Event, app.today));
+    let _ = app.update(Message::Title("Standup".into()));
+    let _ = app.update(Message::Start("11".into()));
+    let _ = app.update(Message::End("10".into()));
+    let _ = app.update(Message::Save);
+    assert!(app.editor.as_ref().unwrap().error.is_some());
+    let _ = app.update(Message::End(String::new()));
+    let _ = app.update(Message::Repeat(Repeat::WEEKDAYS));
+    let _ = app.update(Message::Save);
+    assert_eq!(
+        app.events[0].time,
+        Some((parse_time("11").unwrap(), parse_time("12").unwrap()))
+    );
+    assert_eq!(app.events_on(d("2026-12-21")).count(), 1);
+    assert_eq!(app.events_on(d("2026-12-26")).count(), 0);
+    assert!(event_time("23:30", "").unwrap().is_some());
+}
+
+#[test]
+fn midnight_moves_today_without_losing_your_place() {
+    let mut app = empty();
+    app.set_today(d("2026-12-21"));
+    assert_eq!(app.focus, d("2026-12-21"));
+    app.focus = d("2027-03-01");
+    app.set_today(d("2026-12-22"));
+    assert_eq!(app.focus, d("2027-03-01"));
+}
+
+/// `DAYBOARD_SHOTS=/some/dir cargo test shots` writes PNGs of each screen.
+#[test]
+fn shots() {
+    let Some(dir) = std::env::var_os("DAYBOARD_SHOTS").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let mut app = empty();
+    for name in ["Work", "Home", "Reading"] {
+        app.db.add_project(name).unwrap();
+    }
+    let events = [
+        ("Office", "2026-12-14", None, Repeat::WEEKDAYS),
+        (
+            "Morning Standup",
+            "2026-12-14",
+            Some(("11", "12")),
+            Repeat::WEEKDAYS,
+        ),
+        (
+            "Dinner with Asha",
+            "2026-12-20",
+            Some(("19:30", "21")),
+            Repeat::Never,
+        ),
+    ];
+    for (title, date, time, repeat) in events {
+        app.db
+            .save_event(&Event {
+                remind: None,
+                id: 0,
+                title: title.into(),
+                date: d(date),
+                time: time.map(|(a, b)| (parse_time(a).unwrap(), parse_time(b).unwrap())),
+                repeat,
+            })
+            .unwrap();
+    }
+    add(&mut app, "Write the weekly report", "2026-12-18", |t| {
+        t.repeat = Repeat::Weekly(DaySet::only(Weekday::Fri));
+        t.project = Some(1);
+    });
+    add(
+        &mut app,
+        "Review the release checklist",
+        "2026-12-16",
+        |t| {
+            t.done = true;
+            t.project = Some(1);
+        },
+    );
+    add(&mut app, "Renew passport", "2026-12-20", |t| {
+        t.priority = Priority::High;
+        t.project = Some(2);
+    });
+    add(&mut app, "Finish chapter 4", "2026-12-20", |t| {
+        t.project = Some(3);
+        t.priority = Priority::Low;
+    });
+    add(&mut app, "Pay rent", "2026-12-31", |t| {
+        t.repeat = Repeat::Monthly;
+        t.priority = Priority::Medium;
+    });
+    for i in 1..=7 {
+        add(&mut app, &format!("Packing item {i}"), "2026-12-23", |_| ());
+    }
+
+    let shot_at = |app: &App, name: &str, size: Size| {
+        let settings = Settings {
+            default_font: style::FONT,
+            fonts: vec![style::REGULAR_FILE.into(), style::BOLD_FILE.into()],
+            ..Settings::default()
+        };
+        let mut ui: Simulator<'_, Message> = Simulator::with_size(settings, size, app.view());
+        let image = ui.snapshot(&style::theme(app.look)).unwrap();
+        assert!(image.matches_image(dir.join(name)).unwrap());
+    };
+    let shot = |app: &App, name: &str| shot_at(app, name, SIZE);
+    shot(&app, "month");
+    app.mode = Mode::Week;
+    shot(&app, "week");
+    for (title, from, to) in [
+        ("Early run", "01:00", "01:20"),
+        ("Call home", "02:00", "04:00"),
+        ("Plan the trip", "03:00", "05:00"),
+        ("Breakfast", "06:00", "07:00"),
+    ] {
+        app.db
+            .save_event(&Event {
+                remind: None,
+                id: 0,
+                title: title.into(),
+                date: app.today,
+                time: Some((parse_time(from).unwrap(), parse_time(to).unwrap())),
+                repeat: Repeat::Never,
+            })
+            .unwrap();
+    }
+    app.db
+        .save_event(&Event {
+            remind: None,
+            id: 0,
+            title: "Holiday".into(),
+            date: app.today,
+            time: None,
+            repeat: Repeat::Never,
+        })
+        .unwrap();
+    app.reload();
+    app.now = parse_time("5:30").unwrap();
+    app.mode = Mode::Day;
+    shot(&app, "day");
+    app.mode = Mode::Week;
+    drag(&mut app, "Renew passport", Point::new(760.0, 520.0));
+    shot(&app, "drag");
+    let _ = app.update(Message::Escape);
+    let id = find(&app, "Renew passport").id;
+    let _ = app.update(Message::Press(id));
+    let _ = app.update(Message::Released);
+    shot(&app, "task");
+    let _ = app.update(Message::Delete);
+    shot(&app, "undo");
+    let _ = app.update(Message::New(Kind::Task, app.today));
+    let _ = app.update(Message::Title("Send the report".into()));
+    let _ = app.update(Message::Start("17:00".into()));
+    let _ = app.update(Message::Repeat(Repeat::WEEKDAYS));
+    shot(&app, "remind");
+    let _ = app.update(Message::New(Kind::Event, app.today));
+    let _ = app.update(Message::Save);
+    shot(&app, "event");
+    let _ = app.update(Message::Title("Standup".into()));
+    let _ = app.update(Message::Repeat(Repeat::WEEKDAYS));
+    let _ = app.update(Message::RepeatDay(Weekday::Tue));
+    shot(&app, "repeat");
+
+    let _ = app.update(Message::CloseEditor);
+    app.mode = Mode::Team;
+    shot(&app, "team-empty");
+    for name in ["Maya", "Asha", "Dev"] {
+        app.db
+            .save_member(&Member {
+                id: 0,
+                name: name.into(),
+                contact: format!("{}@example.com", name.to_lowercase()),
+            })
+            .unwrap();
+    }
+    let work = [
+        (
+            1,
+            "Login page validation",
+            Status::InProgress,
+            "2026-12-18",
+            "2026-12-16",
+            Some("waiting for API access from Ops"),
+        ),
+        (
+            1,
+            "Write tests for the cart",
+            Status::NotStarted,
+            "2026-12-28",
+            "2026-12-28",
+            None,
+        ),
+        (
+            1,
+            "Fix header on mobile",
+            Status::Done,
+            "2026-12-11",
+            "2026-12-11",
+            None,
+        ),
+        (
+            2,
+            "Order history page",
+            Status::InReview,
+            "2026-12-21",
+            "2026-12-21",
+            None,
+        ),
+    ];
+    for (member, title, status, due, first_due, blocker) in work {
+        app.db
+            .save_work(&Work {
+                id: 0,
+                member,
+                title: title.into(),
+                status,
+                due: d(due),
+                first_due: d(first_due),
+                blocker: blocker.map(|b: &str| (b.into(), d("2026-12-17"))),
+                alarm: Alarm::default(),
+            })
+            .unwrap();
+    }
+    for (title, mine, due) in [
+        ("Share the testing guide", true, "2026-12-19"),
+        ("Read the React docs on effects", false, "2026-12-23"),
+    ] {
+        app.db
+            .save_action(&Action {
+                id: 0,
+                member: 1,
+                title: title.into(),
+                mine,
+                due: d(due),
+                done: false,
+                alarm: Alarm::default(),
+            })
+            .unwrap();
+    }
+    app.member = Some(1);
+    app.reload();
+    let (url, _) = crate::gitlab::tests::server(crate::gitlab::tests::sample);
+    app.gitlab = Some(Config {
+        url,
+        token: "secret".into(),
+        newest_first: true,
+    });
+    app.fetched = gitlab::fetch(app.gitlab.as_ref().unwrap(), &app.members).unwrap();
+    app.fetched_at = parse_time("17:40");
+    for (title, days, number) in [
+        ("AB-101: Search: add filters to the results page", 80, 201),
+        (
+            "Checkout | Create a container for the order summary",
+            67,
+            214,
+        ),
+        (
+            "AB-118: Disable fields and hide the footer for closed orders",
+            24,
+            263,
+        ),
+        (
+            "AB-142: Cleanup: Remove unused files in the cart module",
+            2,
+            318,
+        ),
+        (
+            "AB-137: Add a quantity field for individual products",
+            5,
+            305,
+        ),
+    ] {
+        let mut review = app.fetched.reviews[0].clone();
+        review.member = 1;
+        review.title = title.into();
+        review.reference = format!("web/app!{number}");
+        review.opened += chrono::TimeDelta::days(12 - days);
+        review.since = review.opened.date_naive();
+        app.fetched.reviews.push(review);
+    }
+    shot(&app, "team");
+    shot_at(&app, "team-wide", Size::new(1860.0, 1000.0));
+    shot_at(&app, "team-small", Size::new(1000.0, 640.0));
+    for look in Look::ALL {
+        app.look = look;
+        for (name, mode) in [
+            ("month", Mode::Month),
+            ("week", Mode::Week),
+            ("team", Mode::Team),
+            ("settings", Mode::Settings),
+        ] {
+            app.mode = mode;
+            shot(&app, &format!("{}-{name}", look.name().to_lowercase()));
+        }
+    }
+    app.look = Look::default();
+    app.mode = Mode::Day;
+    shot(&app, "day-actions");
+    app.mode = Mode::Team;
+    app.member = Some(3);
+    shot(&app, "team-unknown");
+    app.gitlab = None;
+    let _ = app.update(Message::GitlabSettings);
+    shot(&app, "connect");
+    let _ = app.update(Message::NewMember);
+    shot(&app, "member");
+    let _ = app.update(Message::EditWork(
+        app.work.iter().find(|w| w.blocker.is_some()).unwrap().id,
+    ));
+    shot(&app, "work");
+}
+
+#[test]
+fn renders_with_nothing_in_it() {
+    let app = empty();
+    let mut ui = simulator(app.view());
+    assert!(ui.find("December 2026").is_ok());
+}

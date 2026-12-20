@@ -1,0 +1,12 @@
+[Unit]
+Description=Dayboard icon in the top bar
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart="@BIN@" --tray
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

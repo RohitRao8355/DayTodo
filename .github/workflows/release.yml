@@ -1,0 +1,88 @@
+# Tests and packs Dayboard for each system. A version tag such as v0.1.0 also
+# publishes the files as a release; a manual run only builds them.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported Ubuntu, so it also runs on newer ones.
+          - { name: ubuntu, os: ubuntu-22.04 }
+          - { name: mac, os: macos-latest }
+          - { name: windows, os: windows-latest }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the version
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --locked
+
+      - name: Pack for Ubuntu
+        if: matrix.name == 'ubuntu'
+        run: |
+          cargo build --release --locked
+          packaging/linux.sh
+          sudo apt-get update
+          sudo apt-get install -y ./dist/dayboard-ubuntu-amd64.deb
+          dayboard --remind
+      - name: Pack for Mac
+        if: matrix.name == 'mac'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          packaging/macos.sh
+          hdiutil attach dist/Dayboard-mac.dmg -mountpoint /tmp/dayboard-disk
+          /tmp/dayboard-disk/Dayboard.app/Contents/MacOS/dayboard --remind
+      - name: Pack for Windows
+        if: matrix.name == 'windows'
+        env:
+          # No separate Visual C++ download needed.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --release --locked
+          mkdir -p dist
+          cp target/release/dayboard.exe dist/Dayboard-windows.exe
+          dist/Dayboard-windows.exe --remind
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum Dayboard* dayboard* > SHA256SUMS.txt
+      - run: >
+          gh release create "$GITHUB_REF_NAME" dist/*
+          --title "Dayboard ${GITHUB_REF_NAME#v}"
+          --notes-file docs/release-notes.md --verify-tag

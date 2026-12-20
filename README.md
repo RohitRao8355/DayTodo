@@ -1,0 +1,102 @@
+# Dayboard
+
+A day planner for the desktop, written in Rust with [Iced](https://iced.rs).
+Month, week and day views, tasks with projects, priorities and repeats, and calendar
+events. Everything is stored locally in SQLite.
+
+![The Team page: merge requests to review, work and 1:1 items](docs/team.png)
+
+## Install
+
+Get the file for your system from the
+[latest release](https://github.com/RohitRao8355/dayboard/releases/latest).
+
+**Ubuntu 22.04 or newer:** download `dayboard-ubuntu-amd64.deb`, then run
+
+    sudo apt install ./dayboard-ubuntu-amd64.deb
+
+in the folder it is in. Open Dayboard from Activities. Log out and back in once to
+start the top bar icon and the reminders that work while the window is closed.
+
+**Mac (macOS 11 or newer):** open `Dayboard-mac.dmg` and drag Dayboard to
+Applications. The app is not signed with an Apple developer certificate, so the
+first time macOS will refuse to open it. Go to System Settings > Privacy & Security,
+find the message about Dayboard, and click Open Anyway.
+
+**Windows 10 or 11:** download `Dayboard-windows.exe` and open it; there is nothing to
+install. It is not signed, so if Windows shows "Windows protected your PC", click
+More info, then Run anyway. Notifications appear under the name Windows PowerShell.
+
+On Mac and Windows, notifications appear only while Dayboard is open, and there is no
+top bar icon.
+
+Each person's tasks stay on their own computer; nothing is shared between users.
+
+| System | Tasks | GitLab connection |
+|---|---|---|
+| Ubuntu | `~/.local/share/dayboard` | `~/.config/dayboard` |
+| Mac | `~/Library/Application Support/dayboard` | the same folder |
+| Windows | `%APPDATA%\dayboard` | the same folder |
+
+Copy `dayboard.db` from the tasks folder to back it up.
+
+## Using it
+
+- Click a date in the month to open its week, and a day's heading in the week to
+  open that day. Click an hour in the day's schedule to add an event there.
+- Hover a day in the month and press + to add a task.
+- Click a task to edit it, or drag it to another day.
+- Dragging a repeating task moves only that occurrence. Changing its date in the
+  edit dialog moves the whole schedule.
+- Pick Weekdays or Weekly under Repeat to choose exactly which days it repeats on.
+- Team keeps a page per developer: their work with status, due date and blockers,
+  and the action items from your 1:1s. Your own items also appear in the day view.
+- Connect GitLab in Team to list developers' merge requests that wait for your
+  review. It needs a personal access token with the read_api scope, kept in
+  `~/.config/dayboard/gitlab.json`, readable only by you. It checks every five
+  minutes while open and only reads. Sort them by the date they were opened.
+- Give a task, work or 1:1 item a time to be reminded before it, from 5 minutes to
+  a day ahead. Events with a time can remind you too. `install.sh` adds a timer
+  (`dayboard-remind.timer`) so this works while the window is closed. With GitLab
+  connected it also looks every five minutes for new review requests.
+- Settings has four themes and switches for notifications: all of them, deadlines
+  and events, or review requests. Switched off, the timer skips them too.
+- `install.sh` also puts an icon in the top bar (`dayboard-tray.service`), with what
+  is due today, Open Dayboard and New task. Opening Dayboard again brings the open
+  window to the front instead of starting a second one.
+- Completing a repeating task creates the next one, always after today.
+- Unfinished tasks from earlier days are listed under Overdue on today.
+
+Keys: `N` new task, `E` new event, `M` month, `W` week, `D` day, `P` team, `S` settings, `T` today,
+`←` `→` previous and next, `Esc` close or cancel a drag.
+
+## Building it yourself
+
+With [Rust](https://rustup.rs) installed:
+
+    cargo run --release
+    cargo test
+    ./install.sh            # Linux: build and add to the app menu; run again to update
+    ./install.sh --remove   # take it out again, keeping your tasks
+
+To publish a version, change `version` in `Cargo.toml`, run `cargo build` so that
+`Cargo.lock` follows, commit, and push a matching tag such as `v0.2.0`. GitHub then
+builds and publishes the files for all three systems.
+
+## Code
+
+
+- `src/model.rs`: data types, recurrence and date arithmetic
+- `src/db.rs`: SQLite storage
+- `src/gitlab.rs`: reading merge requests from GitLab
+- `src/reminders.rs`: desktop notifications
+- `src/paths.rs`: where each system keeps the files
+- `src/tray.rs`: the top bar icon (Linux)
+- `src/link.rs`: reaching the open window from another launch
+- `src/app.rs`: state and updates
+- `src/view.rs`, `src/team.rs`, `src/settings.rs`, `src/style.rs`: interface
+- `src/tests.rs`: headless interface tests; `DAYBOARD_SHOTS=/some/dir cargo test shots`
+  also saves a picture of each screen
+
+The [Ubuntu fonts](assets/fonts) are included under the
+[Ubuntu Font Licence](assets/fonts/LICENCE.txt).

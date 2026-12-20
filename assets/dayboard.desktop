@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Dayboard
+Comment=Plan tasks and events by month, week and day
+Exec=@BIN@
+Icon=dayboard
+Terminal=false
+Categories=Office;Calendar;ProjectManagement;
+Keywords=todo;task;planner;calendar;
+StartupWMClass=dayboard
