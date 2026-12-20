@@ -756,6 +756,7 @@ dependencies = [
  "tauri-winrt-notification",
  "ureq",
  "winresource",
+ "zbus",
 ]
 
 [[package]]

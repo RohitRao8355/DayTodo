@@ -1,11 +1,11 @@
 //! The Team view: everyone at a glance, and one developer's page.
 
-use crate::app::{App, Kind, Message, REFRESH_MINUTES};
+use crate::app::{App, Kind, Message, Only, REFRESH_MINUTES};
 use crate::gitlab::Review;
 use crate::model::*;
 use crate::reminders::describe;
 use crate::style;
-use crate::view::dot;
+use crate::view::{dot, tick};
 use chrono::{Datelike, NaiveDate};
 use iced::widget::{
     Column, Row, button, column, container, mouse_area, responsive, row, scrollable, space, text,
@@ -20,6 +20,14 @@ const SIDE_BY_SIDE: f32 = 700.0;
 const ROOMY_REVIEWS: f32 = 520.0;
 /// How the two columns share the width.
 const COLUMNS: (u16, u16) = (11, 9);
+/// Both columns together. Keeps a row's ends close enough to read as one in a
+/// wide window: merge requests get up to 620.
+const WIDEST_COLUMNS: f32 = 1143.0;
+/// A longer list of merge requests scrolls on its own. About six and a half, so
+/// that the cut-off one shows there is more.
+const TALLEST_REVIEWS: f32 = 420.0;
+/// How many 1:1 notes show before asking for the rest.
+const LATEST_NOTES: usize = 3;
 
 impl App {
     pub fn team(&self) -> El<'_> {
@@ -187,7 +195,14 @@ impl App {
 
     /// Newest and oldest are by the date the merge request was opened.
     pub fn sorted_reviews(&self, member: i64) -> Vec<&Review> {
-        let mut reviews: Vec<_> = self.reviews(member).collect();
+        self.sorted(&self.fetched.reviews, member)
+    }
+
+    fn sorted<'a>(&self, list: &'a [Review], member: i64) -> Vec<&'a Review> {
+        let mut reviews: Vec<_> = list
+            .iter()
+            .filter(|r| r.member == member && self.only.includes(r))
+            .collect();
         reviews.sort_by_key(|r| r.opened);
         if self.newest_first() {
             reviews.reverse();
@@ -199,20 +214,96 @@ impl App {
         self.gitlab.as_ref().is_some_and(|c| c.newest_first)
     }
 
+    /// What the developer has to act on, or nothing if that list is empty.
+    fn waiting_section(&self, member: &Member, roomy: bool) -> Option<El<'_>> {
+        let waiting = self.sorted(&self.fetched.waiting, member.id);
+        let count = waiting.len();
+        (count > 0).then(|| {
+            section(
+                format!("Waiting on {}", member.name),
+                count,
+                style::c().ageing,
+                None,
+                self.review_list(waiting, roomy),
+            )
+        })
+    }
+
+    /// Filters and order, for every list of merge requests on the page.
+    fn review_filter(&self) -> El<'_> {
+        let pick = |label, on, message| {
+            button(text(label).size(13))
+                .padding([5, 10])
+                .style(style::choice(on))
+                .on_press(message)
+        };
+        let newest = self.newest_first();
+        row![
+            row![
+                pick("For me", !self.everyones, Message::Everyones(false)),
+                pick("All", self.everyones, Message::Everyones(true)),
+            ]
+            .spacing(2),
+            Row::with_children(
+                Only::ALL
+                    .map(|only| pick(only.label(), self.only == only, Message::Only(only)).into())
+            )
+            .spacing(2),
+            row![
+                pick("Newest", newest, Message::NewestFirst(true)),
+                pick("Oldest", !newest, Message::NewestFirst(false)),
+            ]
+            .spacing(2),
+        ]
+        .spacing(18)
+        .wrap()
+        .vertical_spacing(6)
+        .into()
+    }
+
+    fn no_reviews<'a>(&self, message: &'a str) -> El<'a> {
+        let message = if self.only == Only::Any {
+            message
+        } else {
+            "Nothing here matches the filter."
+        };
+        container(empty(message)).padding(14).into()
+    }
+
+    /// Open merge requests that need nothing from the user.
+    fn others_section(&self, member: i64, roomy: bool) -> El<'_> {
+        let others = self.fetched.others.as_deref();
+        let reviews = self.sorted(others.unwrap_or_default(), member);
+        let count = reviews.len();
+        let list = if others.is_none() {
+            container(empty(if self.fetching {
+                "Checking GitLab"
+            } else {
+                "Not loaded yet. Press Refresh to try again."
+            }))
+            .padding(14)
+            .into()
+        } else if reviews.is_empty() {
+            self.no_reviews("No other open merge requests.")
+        } else {
+            self.review_list(reviews, roomy)
+        };
+        section("Other open", count, style::c().muted, None, list)
+    }
+
     fn review_section(&self, member: i64, roomy: bool) -> El<'_> {
         let reviews = self.sorted_reviews(member);
         let count = reviews.len();
-        let order = |label, newest| {
-            button(text(label).size(13))
-                .padding([5, 10])
-                .style(style::choice(self.newest_first() == newest))
-                .on_press(Message::NewestFirst(newest))
+        let list = if reviews.is_empty() {
+            self.no_reviews("No merge requests need your review.")
+        } else {
+            self.review_list(reviews, roomy)
         };
-        let sort = row![order("Newest", true), order("Oldest", false)].spacing(2);
+        section("To review", count, style::c().event, None, list)
+    }
+
+    fn review_list<'a>(&'a self, reviews: Vec<&'a Review>, roomy: bool) -> El<'a> {
         let mut list = column![];
-        if reviews.is_empty() {
-            list = list.push(container(empty("No merge requests need your review.")).padding(14));
-        }
         for (i, review) in reviews.into_iter().enumerate() {
             if i > 0 {
                 list = list.push(
@@ -224,13 +315,9 @@ impl App {
             }
             list = list.push(self.review_row(review, roomy));
         }
-        section(
-            "To review",
-            count,
-            style::c().event,
-            (count > 1).then(|| sort.into()),
-            list.into(),
-        )
+        container(scrollable(list).style(style::scroll))
+            .max_height(TALLEST_REVIEWS)
+            .into()
     }
 
     fn review_row<'a>(&'a self, review: &'a Review, roomy: bool) -> El<'a> {
@@ -263,6 +350,24 @@ impl App {
         facts = facts.push(text(&review.reference).size(12).color(style::c().muted));
         if review.draft {
             facts = facts.push(text("Draft").size(12).color(style::c().ageing));
+        }
+        if let Some(verdict) = review.verdict {
+            facts = facts.push(text(verdict).size(12).color(style::c().muted));
+        }
+        if review.pipeline_failed {
+            facts = facts.push(text("Pipeline failed").size(12).color(style::c().late));
+        }
+        if review.unresolved > 0 {
+            let comments = if review.unresolved == 1 {
+                "comment"
+            } else {
+                "comments"
+            };
+            facts = facts.push(
+                text(format!("{} unresolved {comments}", review.unresolved))
+                    .size(12)
+                    .color(style::c().ageing),
+            );
         }
 
         let date = |day: NaiveDate| {
@@ -317,65 +422,88 @@ impl App {
     }
 
     fn member_card<'a>(&'a self, member: &'a Member) -> El<'a> {
-        let mut details = column![text(&member.name).size(15).font(style::BOLD)].spacing(4);
-        match self.current_work(member.id) {
-            Some(work) => {
-                details = details.push(text(&work.title).size(14)).push(
-                    row![
-                        text(work.status.to_string())
-                            .size(12)
-                            .color(style::c().muted),
-                        self.due_label(work.due, work.is_late(self.today)),
-                    ]
-                    .spacing(12),
-                );
-            }
-            None => {
-                details = details.push(text("No open work").size(13).color(style::c().muted));
-            }
-        }
+        let current = self.current_work(member.id);
+        let status = current.map(|work| tag(work.status.to_string(), style::c().muted));
+        let mut details = column![
+            row![text(&member.name).size(16).font(style::BOLD).width(Fill)]
+                .push(status)
+                .spacing(8)
+                .align_y(Center)
+        ]
+        .spacing(8);
+        details = details.push(match current {
+            Some(work) => row![
+                text(&work.title).size(14).width(Fill),
+                self.due_label(work.due, work.is_late(self.today)),
+            ]
+            .spacing(10)
+            .align_y(Center),
+            None => row![text("No open work").size(13).color(style::c().muted)],
+        });
         // Any blocked work counts, not only the current piece.
         for work in &self.work {
             if work.member == member.id
                 && work.is_blocked()
                 && let Some((reason, since)) = &work.blocker
             {
-                details = details.push(
-                    text(format!("{}: {reason}", blocked_text(*since, self.today)))
-                        .size(12)
-                        .color(style::c().late),
-                );
+                let blocked = format!("{}: {reason}", blocked_text(*since, self.today));
+                details = details.push(container(tag(blocked, style::c().late)).width(Fill));
             }
         }
-        let waiting = self.reviews(member.id).count();
-        if waiting > 0 {
-            let requests = if waiting == 1 {
-                "merge request"
-            } else {
-                "merge requests"
-            };
-            details = details.push(
-                text(format!("{waiting} {requests} to review"))
-                    .size(12)
-                    .color(style::c().event),
-            );
-        }
+
+        let theirs = || {
+            self.fetched
+                .waiting
+                .iter()
+                .filter(|r| r.member == member.id)
+        };
+        let failed = self
+            .reviews(member.id)
+            .chain(theirs())
+            .filter(|r| r.pipeline_failed)
+            .count();
         let open = self
             .actions
             .iter()
             .filter(|a| a.member == member.id && !a.done)
             .count();
-        if open > 0 {
-            let items = if open == 1 { "item" } else { "items" };
+        let counts: Vec<El<'_>> = [
+            (
+                self.reviews(member.id).count(),
+                "to review",
+                style::c().event,
+            ),
+            (
+                failed,
+                if failed == 1 {
+                    "failed pipeline"
+                } else {
+                    "failed pipelines"
+                },
+                style::c().late,
+            ),
+            (theirs().count(), "waiting on them", style::c().ageing),
+            (
+                open,
+                if open == 1 { "1:1 item" } else { "1:1 items" },
+                style::c().action,
+            ),
+        ]
+        .into_iter()
+        .filter(|(count, ..)| *count > 0)
+        .map(|(count, label, color)| tag(format!("{count} {label}"), color))
+        .collect();
+        if !counts.is_empty() {
             details = details.push(
-                text(format!("{open} open 1:1 {items}"))
-                    .size(12)
-                    .color(style::c().muted),
+                Row::with_children(counts)
+                    .spacing(6)
+                    .wrap()
+                    .vertical_spacing(6),
             );
         }
         button(details.width(Fill))
             .width(Fill)
-            .padding(12)
+            .padding([12, 14])
             .style(style::member(self.member == Some(member.id)))
             .on_press(Message::SelectMember(member.id))
             .into()
@@ -392,7 +520,12 @@ impl App {
             .iter()
             .filter(|a| a.member == member.id)
             .partition(|a| a.done);
-        let count = done.len() + open.len() + finished.len() + agreed.len();
+        let notes: Vec<_> = self
+            .notes
+            .iter()
+            .filter(|n| n.member == member.id)
+            .collect();
+        let count = done.len() + open.len() + finished.len() + agreed.len() + notes.len();
 
         let remove = if self.confirm_member {
             let label = match count {
@@ -455,6 +588,39 @@ impl App {
             actions.into(),
         );
 
+        let note_count = notes.len();
+        let mut list = column![].spacing(8).padding(10);
+        if notes.is_empty() {
+            list = list.push(container(empty("No notes from your 1:1s yet.")).padding(4));
+        }
+        let shown = if self.show_notes {
+            note_count
+        } else {
+            LATEST_NOTES
+        };
+        for note in notes.into_iter().take(shown) {
+            list = list.push(self.note_card(note));
+        }
+        if note_count > LATEST_NOTES {
+            let label = if self.show_notes {
+                "Show only the latest notes".to_owned()
+            } else {
+                format!("Show {} earlier", note_count - LATEST_NOTES)
+            };
+            list = list.push(
+                button(text(label).size(13))
+                    .style(style::quiet)
+                    .on_press(Message::ShowNotes(!self.show_notes)),
+            );
+        }
+        let notes = section(
+            "1:1 notes",
+            note_count,
+            style::c().muted,
+            Some(add("Add note", Kind::Note).into()),
+            list.into(),
+        );
+
         // Shown once GitLab knows who this is, so an empty list means "none".
         let known = matches!(self.fetched.accounts.get(&member.id), Some(Ok(_)));
         let beside = known && width >= SIDE_BY_SIDE;
@@ -465,22 +631,35 @@ impl App {
             } else {
                 1.0
             };
-            self.review_section(member.id, width * share >= ROOMY_REVIEWS)
+            let roomy = width * share >= ROOMY_REVIEWS;
+            column![self.review_filter(), self.review_section(member.id, roomy)]
+                .push(self.waiting_section(member, roomy))
+                .push(
+                    self.everyones
+                        .then(|| self.others_section(member.id, roomy)),
+                )
+                .spacing(if beside { 16 } else { 22 })
         });
         let sections: El<'_> = if beside {
-            row![
-                container(column![].push(reviews)).width(FillPortion(COLUMNS.0)),
-                column![work, actions]
-                    .spacing(16)
-                    .width(FillPortion(COLUMNS.1)),
-            ]
-            .spacing(16)
+            // On the columns themselves a maximum would do nothing: their share
+            // of the row is also their minimum.
+            container(
+                row![
+                    container(column![].push(reviews)).width(FillPortion(COLUMNS.0)),
+                    column![work, actions, notes]
+                        .spacing(16)
+                        .width(FillPortion(COLUMNS.1)),
+                ]
+                .spacing(16),
+            )
+            .max_width(WIDEST_COLUMNS)
             .into()
         } else {
             column![]
                 .push(reviews)
                 .push(work)
                 .push(actions)
+                .push(notes)
                 .spacing(22)
                 .into()
         };
@@ -578,15 +757,8 @@ impl App {
 
     fn action_card<'a>(&'a self, action: &'a Action, who: String) -> El<'a> {
         let late = !action.done && action.due < self.today;
-        let check = button(space())
-            .width(16)
-            .height(16)
-            .padding(0)
-            .style(style::check(
-                style::priority_color(Priority::None),
-                action.done,
-            ))
-            .on_press(Message::ToggleAction(action.id));
+        let check =
+            tick(Priority::None, action.done, 16.0).on_press(Message::ToggleAction(action.id));
         let color = if action.done {
             style::c().muted
         } else {
@@ -620,6 +792,23 @@ impl App {
             .spacing(10),
             action.done,
             Message::EditAction(action.id),
+        )
+    }
+
+    fn note_card<'a>(&self, note: &'a Note) -> El<'a> {
+        let date = if note.date.year() == self.today.year() {
+            note.date.format("%a %-d %b")
+        } else {
+            note.date.format("%a %-d %b %Y")
+        };
+        card(
+            column![
+                text(date.to_string()).size(12).color(style::c().muted),
+                text(&note.text).size(14)
+            ]
+            .spacing(5),
+            false,
+            Message::EditNote(note.id),
         )
     }
 
@@ -669,10 +858,18 @@ fn when<'a>(alarm: Alarm) -> Option<El<'a>> {
     describe(alarm.time, alarm.remind).map(|t| text(t).size(12).color(style::c().muted).into())
 }
 
+/// A short fact on a tint of its own colour.
+fn tag<'a>(label: String, color: Color) -> El<'a> {
+    container(text(label).size(12).color(color))
+        .padding([3, 8])
+        .style(style::fill(color.scale_alpha(0.12), 5.0))
+        .into()
+}
+
 /// A framed block with a coloured heading, so that merge requests, work and
 /// action items cannot be mistaken for one another.
 fn section<'a>(
-    title: &'a str,
+    title: impl text::IntoFragment<'a>,
     count: usize,
     color: Color,
     control: Option<El<'a>>,

@@ -219,6 +219,13 @@ pub struct Project {
     pub name: String,
 }
 
+/// A part of a task, ticked off on its own.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Step {
+    pub title: String,
+    pub done: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     /// 0 until saved.
@@ -235,6 +242,8 @@ pub struct Task {
     /// The occurrence created when this one was completed.
     pub next: Option<i64>,
     pub alarm: Alarm,
+    pub notes: String,
+    pub steps: Vec<Step>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +356,16 @@ pub struct Action {
     pub due: NaiveDate,
     pub done: bool,
     pub alarm: Alarm,
+}
+
+/// What was discussed in a 1:1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// 0 until saved.
+    pub id: i64,
+    pub member: i64,
+    pub date: NaiveDate,
+    pub text: String,
 }
 
 /// A due date in words, relative to today when it is close or missed.

@@ -84,6 +84,7 @@ impl App {
                         .style(style::fill(style::c().panel, 10.0))
                         .into()
                 ),
+                group("Backups", self.backup_status()),
             ]
             .spacing(32)
             .max_width(900),
@@ -91,6 +92,29 @@ impl App {
         .style(style::scroll)
         .height(Fill)
         .width(Fill)
+        .into()
+    }
+
+    fn backup_status(&self) -> El<'_> {
+        let folder = self.reminders.as_deref().map(crate::db::backup_dir);
+        let last = match self.last_backup {
+            Some(day) => format!("Last backup: {}", day.format("%A, %-d %B %Y")),
+            None => "No backup yet".to_owned(),
+        };
+        let about = format!(
+            "A copy is saved once a day and the last {} are kept. They are on this computer, so \
+             also copy the folder somewhere else to be safe if the disk fails.",
+            crate::db::BACKUPS
+        );
+        let small = |words: String| text(words).size(13).color(style::c().muted);
+        container(
+            column![text(last).size(15), small(about)]
+                .push(folder.map(|f| small(f.display().to_string())))
+                .spacing(6),
+        )
+        .padding([18, 22])
+        .width(Fill)
+        .style(style::fill(style::c().panel, 10.0))
         .into()
     }
 

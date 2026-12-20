@@ -45,27 +45,42 @@ Each person's tasks stay on their own computer; nothing is shared between users.
 | Mac | `~/Library/Application Support/dayboard` | the same folder |
 | Windows | `%APPDATA%\dayboard` | the same folder |
 
-Copy `dayboard.db` from the tasks folder to back it up.
+Dayboard saves a copy once a day in `backups` in the tasks folder and keeps the last
+14. They are on the same disk, so also copy that folder somewhere else now and then.
+To restore one, close Dayboard, stop the top bar icon and the timer on Ubuntu
+(`systemctl --user stop dayboard-tray.service dayboard-remind.timer`), and copy the
+backup over `dayboard.db`. Then log out and back in.
 
 ## Using it
 
-- Click a date in the month to open its week, and a day's heading in the week to
+- Click a date or Expand in the month to open its week, and a day's heading in the week to
   open that day. Click an hour in the day's schedule to add an event there.
-- Hover a day in the month and press + to add a task.
+- Click the empty part of a day to add a task to it.
+- Type the date and time as part of a new title, such as "Send report tomorrow 5pm",
+  "Call Asha next friday" or "Trip 3 jan". They are read at the start or the end of the
+  title, and the dialog shows what it understood before you save.
+- A task can have notes and subtasks. A repeating task starts its subtasks again.
+- Press `/` to search tasks, events, work, 1:1 items and notes.
 - Click a task to edit it, or drag it to another day.
 - Dragging a repeating task moves only that occurrence. Changing its date in the
   edit dialog moves the whole schedule.
 - Pick Weekdays or Weekly under Repeat to choose exactly which days it repeats on.
 - Team keeps a page per developer: their work with status, due date and blockers,
-  and the action items from your 1:1s. Your own items also appear in the day view.
+  and the action items and dated notes from your 1:1s. Your own items also appear in the day view.
 - Connect GitLab in Team to list developers' merge requests that wait for your
   review. It needs a personal access token with the read_api scope, kept in
   `~/.config/dayboard/gitlab.json`, readable only by you. It checks every five
   minutes while open and only reads. Sort them by the date they were opened.
+  It also marks failed pipelines and unresolved comments, and lists what you have
+  reviewed that now waits on the developer. For me lists only merge requests where
+  you are a reviewer; All adds the developer's other open ones. You can also filter
+  by unresolved comments or drafts.
 - Give a task, work or 1:1 item a time to be reminded before it, from 5 minutes to
   a day ahead. Events with a time can remind you too. `install.sh` adds a timer
   (`dayboard-remind.timer`) so this works while the window is closed. With GitLab
   connected it also looks every five minutes for new review requests.
+- On Ubuntu, click a notification to open the item or merge request, or snooze a
+  reminder for 10 minutes or an hour.
 - Settings has four themes and switches for notifications: all of them, deadlines
   and events, or review requests. Switched off, the timer skips them too.
 - `install.sh` also puts an icon in the top bar (`dayboard-tray.service`), with what
@@ -75,7 +90,7 @@ Copy `dayboard.db` from the tasks folder to back it up.
 - Unfinished tasks from earlier days are listed under Overdue on today.
 
 Keys: `N` new task, `E` new event, `M` month, `W` week, `D` day, `P` team, `S` settings, `T` today,
-`←` `→` previous and next, `Esc` close or cancel a drag.
+`/` search (then `↑` `↓` and `Enter`), `←` `→` previous and next, `Esc` close or cancel a drag.
 
 ## Building it yourself
 
@@ -99,6 +114,8 @@ builds and publishes the files for all three systems.
 - `src/reminders.rs`: desktop notifications
 - `src/paths.rs`: where each system keeps the files
 - `src/tray.rs`: the top bar icon (Linux)
+- `src/quick.rs`: dates and times typed in a title
+- `src/search.rs`: search
 - `src/link.rs`: reaching the open window from another launch
 - `src/app.rs`: state and updates
 - `src/view.rs`, `src/team.rs`, `src/settings.rs`, `src/style.rs`: interface

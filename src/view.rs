@@ -9,7 +9,7 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{
     Column, Row, button, column, container, hover, mouse_area, opaque, pick_list, pin, responsive,
-    rich_text, row, scrollable, space, span, stack, text, text_input,
+    rich_text, row, scrollable, space, span, stack, text, text_editor, text_input,
 };
 use iced::{Center, Color, Element, Fill, Font, Padding, Shrink, mouse};
 use std::fmt;
@@ -42,7 +42,10 @@ impl App {
         // Always three layers, so opening one never resets the others.
         let overlay = match &self.editor {
             Some(editor) => self.dialog(editor),
-            None => self.ghost().unwrap_or_else(|| space().into()),
+            None => match &self.search {
+                Some(query) => self.search_box(query),
+                None => self.ghost().unwrap_or_else(|| space().into()),
+            },
         };
         let notice = self.notice().unwrap_or_else(|| space().into());
         stack![base, notice, overlay]
@@ -56,33 +59,45 @@ impl App {
         let late = self.overdue().len();
 
         let mut projects = column![
-            text("Projects").size(13).color(style::c().muted),
+            container(text("Projects").size(13).color(style::c().muted))
+                .padding(Padding::from([0, 10]).bottom(4)),
             self.project_row(None, "All tasks"),
         ]
         .spacing(2);
         for project in &self.projects {
             projects = projects.push(self.project_row(Some(project.id), &project.name));
         }
-        let add = text_input("Add a project", &self.new_project)
+        let add = text_input("+  Add a project", &self.new_project)
             .on_input(Message::NewProjectInput)
             .on_submit(Message::AddProject)
             .size(14)
             .padding([7, 10])
-            .style(style::input);
+            .style(style::side_input);
 
         let mut top = column![
-            text("Dayboard").size(20).font(style::BOLD),
+            row![logo(), text("Dayboard").size(20).font(style::BOLD)]
+                .spacing(10)
+                .align_y(Center),
             column![
-                button(text("New task").size(14).font(style::BOLD).center())
+                button(with_key(
+                    text("New task").size(14).font(style::BOLD),
+                    "N",
+                    style::c().on_today
+                ))
+                .width(Fill)
+                .padding([9, 12])
+                .style(style::primary)
+                .on_press(Message::New(Kind::Task, day)),
+                button(with_key(text("New event").size(14), "E", style::c().muted))
                     .width(Fill)
                     .padding([9, 12])
-                    .style(style::primary)
-                    .on_press(Message::New(Kind::Task, day)),
-                button(text("New event").size(14).center())
-                    .width(Fill)
-                    .padding([9, 12])
-                    .style(style::choice(true))
+                    .style(style::outline)
                     .on_press(Message::New(Kind::Event, day)),
+                button(with_key(text("Search").size(14), "/", style::c().muted))
+                    .width(Fill)
+                    .padding([9, 12])
+                    .style(style::quiet)
+                    .on_press(Message::OpenSearch),
             ]
             .spacing(8),
         ]
@@ -91,30 +106,54 @@ impl App {
             top = top.push(
                 button(row![
                     text("Overdue").size(14).width(Fill),
-                    text(late).size(14)
+                    text(late).size(14).font(style::BOLD)
                 ])
-                .padding([7, 10])
-                .style(style::danger)
+                .padding([8, 12])
+                .style(style::warning)
                 .on_press(Message::OpenWeek(self.today)),
             );
         }
 
+        let keys = [
+            ("M", "Month", Message::Show(Mode::Month)),
+            ("W", "Week", Message::Show(Mode::Week)),
+            ("D", "Day", Message::Show(Mode::Day)),
+            ("P", "Team", Message::Show(Mode::Team)),
+            ("T", "Today", Message::GoToday),
+        ]
+        .map(|(letter, name, message)| {
+            button(
+                row![key(letter, style::c().muted), text(name).size(12)]
+                    .spacing(6)
+                    .align_y(Center),
+            )
+            .width(90)
+            .padding([3, 10])
+            .style(style::quiet)
+            .on_press(message)
+            .into()
+        });
+        let footer = column![
+            container(space())
+                .width(Fill)
+                .height(1)
+                .style(style::fill(style::c().line, 0.0)),
+            button(with_key(text("Settings").size(14), "S", style::c().muted))
+                .width(Fill)
+                .padding([7, 10])
+                .style(style::choice(self.mode == Mode::Settings))
+                .on_press(Message::Show(Mode::Settings)),
+            Row::with_children(keys).wrap().vertical_spacing(2),
+        ]
+        .spacing(12);
+
         container(
             column![
                 top,
-                scrollable(column![projects, add].spacing(10))
+                scrollable(column![projects, add].spacing(8))
                     .style(style::scroll)
                     .height(Fill),
-                button(text("Settings").size(14))
-                    .width(Fill)
-                    .padding([7, 10])
-                    .style(style::choice(self.mode == Mode::Settings))
-                    .on_press(Message::Show(Mode::Settings)),
-                text(
-                    "Press N for a new task, E for an event, M, W or D to switch view, P for your team, S for settings, T for today."
-                )
-                .size(12)
-                .color(style::c().muted),
+                footer,
             ]
             .spacing(20),
         )
@@ -137,8 +176,9 @@ impl App {
             container(text(name).size(14).wrapping(Wrapping::None))
                 .width(Fill)
                 .clip(true),
-            text(open).size(13).color(style::c().muted),
         ]
+        // Nothing open needs no number.
+        .push((open > 0).then(|| text(open).size(13).color(style::c().muted)))
         .spacing(10)
         .align_y(Center);
         let select = button(label)
@@ -268,7 +308,8 @@ impl App {
         if day == self.today {
             let late = self.overdue().len();
             if late > 0 {
-                items.push(
+                items.push(to_week(
+                    day,
                     container(
                         text(format!("{late} overdue"))
                             .size(12)
@@ -276,9 +317,8 @@ impl App {
                     )
                     .height(CHIP)
                     .padding([0, 6])
-                    .align_y(Center)
-                    .into(),
-                );
+                    .align_y(Center),
+                ));
             }
         }
         items.extend(self.events_on(day).map(event_chip));
@@ -287,7 +327,8 @@ impl App {
         if items.len() > slots {
             let hidden = items.len() - (slots - 1);
             items.truncate(slots - 1);
-            items.push(
+            items.push(to_week(
+                day,
                 container(
                     text(format!("{hidden} more"))
                         .size(12)
@@ -295,17 +336,15 @@ impl App {
                 )
                 .height(CHIP)
                 .padding([0, 6])
-                .align_y(Center)
-                .into(),
-            );
+                .align_y(Center),
+            ));
         }
 
         let number = text(day.day()).size(15).font(style::BOLD);
-        let number: El<'_> = if day == self.today {
+        let number = if day == self.today {
             container(number.color(style::c().on_today))
                 .padding([2, 7])
                 .style(style::fill(style::c().today, 5.0))
-                .into()
         } else {
             container(number.color(if outside {
                 style::c().faint
@@ -313,8 +352,8 @@ impl App {
                 style::c().text
             }))
             .padding([2, 6])
-            .into()
         };
+        let number = to_week(day, number);
 
         let targeted = self.is_drop_target(day);
         let cell = container(
@@ -334,17 +373,14 @@ impl App {
             style::outlined(style::c().panel, style::c().panel, 8.0)
         });
 
-        let cell = self
-            .drop_zone(day, cell)
-            .on_press(Message::OpenWeek(day))
-            .interaction(mouse::Interaction::Pointer);
-        let add = button(text("+").size(16).line_height(1.0))
+        let cell = self.drop_zone(day, cell);
+        let expand = button(text("Expand").size(12))
             .padding([3, 8])
             .style(style::quiet)
-            .on_press(Message::New(Kind::Task, day));
+            .on_press(Message::OpenWeek(day));
         hover(
             cell,
-            container(add)
+            container(expand)
                 .width(Fill)
                 .height(Fill)
                 .padding(4)
@@ -356,7 +392,7 @@ impl App {
         let color = self.title_color(task);
         let chip = container(
             row![
-                check(task, 12.0),
+                check(task, 14.0),
                 text(&task.title)
                     .size(13)
                     .color(color)
@@ -618,6 +654,22 @@ impl App {
         if let Some(when) = describe(task.alarm.time, task.alarm.remind) {
             details = details.push(text(when).size(12).color(style::c().muted));
         }
+        if !task.steps.is_empty() {
+            let done = task.steps.iter().filter(|s| s.done).count();
+            let all = task.steps.len();
+            details = details.push(
+                text(format!("{done} of {all} subtasks"))
+                    .size(12)
+                    .color(style::c().muted),
+            );
+        }
+        if let Some(line) = task.notes.lines().find(|l| !l.trim().is_empty()) {
+            details = details.push(
+                text(shorten(line.trim(), 60))
+                    .size(12)
+                    .color(style::c().muted),
+            );
+        }
         if in_overdue {
             details = details.push(
                 text(task.date.format("%a %-d %b").to_string())
@@ -667,7 +719,8 @@ impl App {
         day: NaiveDate,
         content: impl Into<El<'a>>,
     ) -> iced::widget::MouseArea<'a, Message> {
-        let area = mouse_area(content);
+        // What is inside takes its own clicks, so this is the empty part.
+        let area = mouse_area(content).on_press(Message::New(Kind::Task, day));
         if self.drag.is_some() {
             area.on_move(move |_| Message::DragOver(day))
                 .on_exit(Message::DragOut(day))
@@ -747,6 +800,8 @@ impl App {
             (Kind::Work, _) => "Edit work",
             (Kind::Action, 0) => "New 1:1 action item",
             (Kind::Action, _) => "Edit 1:1 action item",
+            (Kind::Note, 0) => "New 1:1 note",
+            (Kind::Note, _) => "Edit 1:1 note",
             (Kind::Member, 0) => "Add developer",
             (Kind::Member, _) => "Edit developer",
             (Kind::Gitlab, 0) => "Connect GitLab",
@@ -758,21 +813,59 @@ impl App {
             .find(|m| m.id == editor.member)
             .map_or("Developer", |m| m.name.as_str());
         let hint = match editor.kind {
+            Kind::Task if editor.id == 0 => "Send report tomorrow 5pm",
             Kind::Task | Kind::Action => "What needs doing?",
             Kind::Event => "What is happening?",
             Kind::Work => "What are they working on?",
+            Kind::Note => "What did you talk about?",
             Kind::Member => "Name",
             Kind::Gitlab => "https://gitlab.example.com",
         };
-        let title = text_input(hint, &editor.title)
-            .id(TITLE_INPUT)
-            .on_input(Message::Title)
-            .on_submit(Message::Save)
-            .size(16)
-            .padding([10, 12])
-            .style(style::input);
+        let title: El<'_> = if editor.kind == Kind::Note {
+            text_editor(&editor.note)
+                .id(TITLE_INPUT)
+                .placeholder(hint)
+                .on_action(Message::NoteText)
+                .size(15)
+                .padding([10, 12])
+                .height(300)
+                .style(style::editor)
+                .into()
+        } else {
+            text_input(hint, &editor.title)
+                .id(TITLE_INPUT)
+                .on_input(Message::Title)
+                .on_submit(Message::Save)
+                .size(16)
+                .padding([10, 12])
+                .style(style::input)
+                .into()
+        };
 
         let mut fields = column![title].spacing(18).width(Fill);
+        if let Some(quick) = editor.quick(self.today) {
+            let date = quick.date.unwrap_or(editor.date);
+            let time = quick.time.map(|t| t.format(" at %H:%M").to_string());
+            fields = fields.push(
+                row![
+                    text(format!(
+                        "“{}” on {}{}",
+                        shorten(&quick.title, 30),
+                        date.format("%a %-d %b"),
+                        time.unwrap_or_default()
+                    ))
+                    .size(13)
+                    .color(style::c().event)
+                    .width(Fill),
+                    button(text("Keep as typed").size(12))
+                        .padding([4, 8])
+                        .style(style::quiet)
+                        .on_press(Message::KeepTitle),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            );
+        }
         match editor.kind {
             Kind::Task => {
                 let mut options = vec![ProjectChoice(None, "No project".into())];
@@ -866,6 +959,7 @@ impl App {
                     row![who(member, false), who("Me", true)].spacing(2),
                 ));
             }
+            Kind::Note => {}
             Kind::Member => {
                 fields = fields
                     .push(field(
@@ -930,6 +1024,18 @@ impl App {
         if matches!(editor.kind, Kind::Task | Kind::Event) {
             fields = fields.push(field("Repeat", repeat_picker(editor)));
         }
+        if editor.kind == Kind::Task {
+            fields = fields.push(field("Subtasks", steps(editor))).push(field(
+                "Notes",
+                text_editor(&editor.note)
+                    .placeholder("Anything worth remembering")
+                    .on_action(Message::NoteText)
+                    .size(14)
+                    .padding([8, 12])
+                    .height(90)
+                    .style(style::editor),
+            ));
+        }
         let first = editor.first_date();
         if first != editor.date {
             fields = fields.push(
@@ -953,6 +1059,7 @@ impl App {
                 Kind::Event => "Delete event",
                 Kind::Work => "Delete work",
                 Kind::Action => "Delete item",
+                Kind::Note => "Delete note",
                 Kind::Member => "",
                 Kind::Gitlab => "Disconnect",
             };
@@ -968,6 +1075,7 @@ impl App {
             (Kind::Event, 0) => "Add event",
             (Kind::Work, 0) => "Add work",
             (Kind::Action, 0) => "Add action item",
+            (Kind::Note, 0) => "Save note",
             (Kind::Member, 0) => "Add to team",
             (Kind::Gitlab, 0) => "Connect",
             _ => "Save changes",
@@ -992,6 +1100,17 @@ impl App {
                     .on_press(Message::Save),
             );
 
+        // A task has the most to fill in, more than a small window is high.
+        let fields: El<'_> = if editor.kind == Kind::Task {
+            container(
+                scrollable(container(fields).padding(Padding::ZERO.right(14))).style(style::scroll),
+            )
+            .width(Fill)
+            .max_height(470)
+            .into()
+        } else {
+            fields.into()
+        };
         let dated = !matches!(editor.kind, Kind::Member | Kind::Gitlab);
         let panel = container(
             column![
@@ -1071,7 +1190,7 @@ impl App {
                 quick("Next week", week_start(self.today) + Days::new(7)),
             ],
         ]
-        .push((editor.kind != Kind::Event).then(|| {
+        .push((!matches!(editor.kind, Kind::Event | Kind::Note)).then(|| {
             row![
                 text("Time").size(13).color(style::c().muted),
                 text_input("Optional, like 17:30", &editor.start)
@@ -1109,6 +1228,38 @@ fn field<'a>(label: &'a str, content: impl Into<El<'a>>) -> El<'a> {
     column![text(label).size(13).color(style::c().muted), content.into()]
         .spacing(6)
         .into()
+}
+
+fn steps(editor: &Editor) -> El<'_> {
+    let mut list = column![].spacing(6);
+    for (at, step) in editor.steps.iter().enumerate() {
+        let color = if step.done {
+            style::c().muted
+        } else {
+            style::c().text
+        };
+        list = list.push(
+            row![
+                tick(Priority::None, step.done, 16.0).on_press(Message::ToggleStep(at)),
+                text(&step.title).size(14).color(color).width(Fill),
+                button(text("Remove").size(12))
+                    .padding([3, 6])
+                    .style(style::quiet)
+                    .on_press(Message::RemoveStep(at)),
+            ]
+            .spacing(10)
+            .align_y(Center),
+        );
+    }
+    list.push(
+        text_input("Add a subtask, then press Enter", &editor.new_step)
+            .on_input(Message::NewStep)
+            .on_submit(Message::AddStep)
+            .size(14)
+            .padding([8, 12])
+            .style(style::input),
+    )
+    .into()
 }
 
 /// The kinds of repeat and, for weekly ones, which days.
@@ -1156,6 +1307,38 @@ fn arrow<'a>(glyph: &'a str, message: Message) -> El<'a> {
         .into()
 }
 
+/// The app icon's three columns, in the theme's colours.
+fn logo<'a>() -> El<'a> {
+    let bar = |color, height: f32| {
+        container(space())
+            .width(6)
+            .height(height)
+            .style(style::fill(color, 2.0))
+    };
+    row![
+        bar(style::c().muted, 13.0),
+        bar(style::c().today, 20.0),
+        bar(style::c().muted, 9.0),
+    ]
+    .spacing(3)
+    .into()
+}
+
+/// A keyboard shortcut, drawn like a key.
+fn key<'a>(letter: &'a str, color: Color) -> El<'a> {
+    container(text(letter).size(11).color(color))
+        .center_x(18)
+        .padding([2, 0])
+        .style(style::fill(color.scale_alpha(0.14), 4.0))
+        .into()
+}
+
+fn with_key<'a>(label: iced::widget::Text<'a>, letter: &'a str, color: Color) -> El<'a> {
+    row![label.width(Fill), key(letter, color)]
+        .align_y(Center)
+        .into()
+}
+
 pub fn dot<'a>(color: Color, size: f32) -> El<'a> {
     container(space())
         .width(size)
@@ -1165,15 +1348,31 @@ pub fn dot<'a>(color: Color, size: f32) -> El<'a> {
 }
 
 fn check<'a>(task: &Task, size: f32) -> El<'a> {
-    button(space())
+    tick(task.priority, task.done, size)
+        .on_press(Message::Toggle(task.id))
+        .into()
+}
+
+/// An empty circle, or a filled one with a tick in it.
+pub fn tick<'a>(priority: Priority, done: bool, size: f32) -> iced::widget::Button<'a, Message> {
+    // The font and letter that iced draws its own checkboxes with.
+    let mark = text(if done { "\u{f00c}" } else { "" })
+        .font(Font::with_name("Iced-Icons"))
+        .size(size * 0.6)
+        .line_height(1.0)
+        .color(style::c().base);
+    button(container(mark).center(Fill))
         .width(size)
         .height(size)
         .padding(0)
-        .style(style::check(
-            style::priority_color(task.priority),
-            task.done,
-        ))
-        .on_press(Message::Toggle(task.id))
+        .style(style::check(style::priority_color(priority), done))
+}
+
+/// Part of a day in the month that opens its week.
+fn to_week<'a>(day: NaiveDate, content: impl Into<El<'a>>) -> El<'a> {
+    mouse_area(content)
+        .on_press(Message::OpenWeek(day))
+        .interaction(mouse::Interaction::Pointer)
         .into()
 }
 

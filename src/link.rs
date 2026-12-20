@@ -1,5 +1,6 @@
 //! Lets a second launch, or the top bar icon, reach the window that is open.
 
+use crate::app::Kind;
 use iced::futures::channel::mpsc;
 use socket::{Stream, bind, connect};
 use std::io::{Read, Write};
@@ -10,20 +11,45 @@ use std::time::Duration;
 pub enum Request {
     Show,
     NewTask,
+    /// One item, from its notification.
+    Open(Kind, i64),
 }
 
+/// A letter, then a number that only `Open` uses.
+type Code = [u8; 9];
+
 impl Request {
-    fn code(self) -> u8 {
-        match self {
-            Request::Show => b's',
-            Request::NewTask => b't',
-        }
+    fn code(self) -> Code {
+        let (letter, id) = match self {
+            Request::Show => (b's', 0),
+            Request::NewTask => (b't', 0),
+            Request::Open(kind, id) => (
+                match kind {
+                    Kind::Event => b'E',
+                    Kind::Work => b'W',
+                    Kind::Action => b'A',
+                    _ => b'T',
+                },
+                id,
+            ),
+        };
+        let mut code = [letter; 9];
+        code[1..].copy_from_slice(&id.to_le_bytes());
+        code
     }
 
-    fn from_code(code: u8) -> Option<Self> {
-        [Request::Show, Request::NewTask]
-            .into_iter()
-            .find(|r| r.code() == code)
+    fn from_code(code: Code) -> Option<Self> {
+        let [letter, id @ ..] = code;
+        let id = i64::from_le_bytes(id);
+        Some(match letter {
+            b's' => Request::Show,
+            b't' => Request::NewTask,
+            b'T' => Request::Open(Kind::Task, id),
+            b'E' => Request::Open(Kind::Event, id),
+            b'W' => Request::Open(Kind::Work, id),
+            b'A' => Request::Open(Kind::Action, id),
+            _ => return None,
+        })
     }
 }
 
@@ -41,10 +67,10 @@ pub fn send(path: &Path, request: Request) -> bool {
     let ask = || -> std::io::Result<bool> {
         let mut stream = connect(path)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        stream.write_all(&[request.code()])?;
+        stream.write_all(&request.code())?;
         let mut answer = [0];
         stream.read_exact(&mut answer)?;
-        Ok(answer == [request.code()])
+        Ok(answer[0] == request.code()[0])
     };
     ask().unwrap_or(false)
 }
@@ -74,10 +100,10 @@ pub fn listen(path: &PathBuf) -> mpsc::UnboundedReceiver<Request> {
 
 fn answer(mut stream: Stream) -> Option<Request> {
     stream.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
-    let mut code = [0];
+    let mut code = [0; 9];
     stream.read_exact(&mut code).ok()?;
-    let request = Request::from_code(code[0])?;
-    stream.write_all(&code).ok()?;
+    let request = Request::from_code(code)?;
+    stream.write_all(&code[..1]).ok()?;
     Some(request)
 }
 
@@ -146,7 +172,11 @@ mod tests {
         assert!(path.exists() && !send(&path, Request::Show));
 
         let mut requests = listen(&path);
-        for request in [Request::Show, Request::NewTask] {
+        for request in [
+            Request::Show,
+            Request::NewTask,
+            Request::Open(Kind::Work, 700),
+        ] {
             assert!(send(&path, request));
             let got =
                 iced::futures::executor::block_on(iced::futures::StreamExt::next(&mut requests));

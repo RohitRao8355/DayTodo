@@ -5,6 +5,7 @@ use crate::model::*;
 use crate::style::Look;
 use chrono::{NaiveDate, NaiveTime};
 use rusqlite::{Connection, OptionalExtension, Result, Row, params, types::Type};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub struct Db {
@@ -95,6 +96,49 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 PRAGMA user_version = 6;
 ";
 
+const SCHEMA_NOTES: &str = "
+CREATE TABLE notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    member INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    date TEXT NOT NULL,
+    text TEXT NOT NULL
+);
+PRAGMA user_version = 7;
+";
+
+/// Steps are a JSON list, as they are only ever read with their task.
+const SCHEMA_DETAILS: &str = "
+ALTER TABLE tasks ADD COLUMN notes TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN steps TEXT NOT NULL DEFAULT '[]';
+CREATE TABLE snoozed (key TEXT PRIMARY KEY, until INTEGER NOT NULL);
+PRAGMA user_version = 8;
+";
+
+/// How many daily backups are kept.
+pub const BACKUPS: usize = 14;
+
+/// The backups folder next to this database.
+pub fn backup_dir(database: &Path) -> PathBuf {
+    database.with_file_name("backups")
+}
+
+/// The days that have a backup, oldest first. Other files are left out, so
+/// that they are never deleted either.
+pub fn backups(dir: &Path) -> Vec<NaiveDate> {
+    let mut days: Vec<NaiveDate> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| {
+            let name = file.file_name().into_string().ok()?;
+            let day = name.strip_prefix("dayboard-")?.strip_suffix(".db")?;
+            day.parse().ok()
+        })
+        .collect();
+    days.sort();
+    days
+}
+
 /// Normally `~/.local/share/dayboard/dayboard.db` on Linux.
 pub fn default_path() -> Option<PathBuf> {
     Some(crate::paths::data()?.join("dayboard.db"))
@@ -139,8 +183,54 @@ impl Db {
         if version < 6 {
             tx.execute_batch(SCHEMA_SETTINGS)?;
         }
+        if version < 7 {
+            tx.execute_batch(SCHEMA_NOTES)?;
+        }
+        if version < 8 {
+            tx.execute_batch(SCHEMA_DETAILS)?;
+        }
         tx.commit()?;
         Ok(Self { conn })
+    }
+
+    /// Saves a copy of everything once a day and drops the oldest copies.
+    pub fn back_up(
+        &self,
+        dir: &Path,
+        now: chrono::NaiveDateTime,
+    ) -> std::result::Result<(), String> {
+        let file = |day: NaiveDate| dir.join(format!("dayboard-{day}.db"));
+        let today = now.date();
+        if file(today).exists() {
+            return Ok(());
+        }
+        // The window and the timer may both get here; only one may write.
+        let key = format!("backup {today}");
+        if !self.claim_reminder(&key, now).map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+        let copy = || -> std::result::Result<(), Box<dyn std::error::Error>> {
+            std::fs::create_dir_all(dir)?;
+            // Renamed once complete, so a half-written copy never counts.
+            let partial = dir.join("partial.tmp");
+            if partial.exists() {
+                std::fs::remove_file(&partial)?;
+            }
+            let target = partial
+                .to_str()
+                .ok_or("the folder name is not valid text")?;
+            self.conn.execute("VACUUM INTO ?1", [target])?;
+            std::fs::rename(&partial, file(today))?;
+            for day in backups(dir).into_iter().rev().skip(BACKUPS) {
+                std::fs::remove_file(file(day))?;
+            }
+            Ok(())
+        };
+        copy().map_err(|e| {
+            // Lets the next check try again.
+            let _ = self.release_reminder(&key);
+            format!("the backup in {} failed: {e}", dir.display())
+        })
     }
 
     pub fn projects(&self) -> Result<Vec<Project>> {
@@ -158,7 +248,7 @@ impl Db {
     pub fn tasks(&self) -> Result<Vec<Task>> {
         self.conn
             .prepare(
-                "SELECT id, title, date, anchor, project, priority, repeat, done, next, time, remind
+                "SELECT id, title, date, anchor, project, priority, repeat, done, next, time, remind, notes, steps
                  FROM tasks ORDER BY done, priority DESC, id",
             )?
             .query_map([], |r| {
@@ -173,6 +263,10 @@ impl Db {
                     done: r.get(7)?,
                     next: r.get(8)?,
                     alarm: alarm(r, 9)?,
+                    notes: r.get(11)?,
+                    steps: serde_json::from_str(&r.get::<_, String>(12)?).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(12, Type::Text, Box::new(e))
+                    })?,
                 })
             })?
             .collect()
@@ -239,6 +333,15 @@ impl Db {
                     date,
                     done: false,
                     next: None,
+                    // The same steps, to do again.
+                    steps: task
+                        .steps
+                        .iter()
+                        .map(|s| Step {
+                            done: false,
+                            ..s.clone()
+                        })
+                        .collect(),
                     ..task.clone()
                 },
             )?),
@@ -364,6 +467,29 @@ impl Db {
             .map(drop)
     }
 
+    /// Shows the reminder with this key again at that moment.
+    pub fn snooze(&self, key: &str, until: chrono::NaiveDateTime) -> Result<()> {
+        let until = until.and_utc().timestamp();
+        self.conn
+            .execute("DELETE FROM snoozed WHERE until < ?1 - 604800", [until])?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO snoozed (key, until) VALUES (?1, ?2)",
+                params![key, until],
+            )
+            .map(drop)
+    }
+
+    pub fn snoozed(&self) -> Result<HashMap<String, chrono::NaiveDateTime>> {
+        self.conn
+            .prepare("SELECT key, until FROM snoozed")?
+            .query_map([], |r| {
+                let until = chrono::DateTime::from_timestamp(r.get(1)?, 0).unwrap_or_default();
+                Ok((r.get(0)?, until.naive_utc()))
+            })?
+            .collect()
+    }
+
     /// True if the last background look at GitLab was at least `seconds` ago,
     /// and then counts this as the latest one.
     pub fn claim_review_check(&self, now: i64, seconds: i64) -> Result<bool> {
@@ -481,6 +607,40 @@ impl Db {
             .collect()
     }
 
+    /// Newest first.
+    pub fn notes(&self) -> Result<Vec<Note>> {
+        self.conn
+            .prepare("SELECT id, member, date, text FROM notes ORDER BY date DESC, id DESC")?
+            .query_map([], |r| {
+                Ok(Note {
+                    id: r.get(0)?,
+                    member: r.get(1)?,
+                    date: parsed(r, 2)?,
+                    text: r.get(3)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn save_note(&self, n: &Note) -> Result<i64> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO notes (id, member, date, text) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                (n.id != 0).then_some(n.id),
+                n.member,
+                n.date.to_string(),
+                n.text
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn delete_note(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM notes WHERE id = ?1", [id])
+            .map(drop)
+    }
+
     /// Updates in place: replacing the row would delete the member's items.
     pub fn save_member(&self, m: &Member) -> Result<i64> {
         self.conn.query_row(
@@ -492,7 +652,7 @@ impl Db {
         )
     }
 
-    /// Also deletes the member's work and action items.
+    /// Also deletes the member's work, action items and notes.
     pub fn delete_member(&self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM members WHERE id = ?1", [id])
@@ -587,13 +747,15 @@ fn time_text(time: Option<NaiveTime>) -> Option<String> {
 // first, which would clear other tasks' `next` links to it.
 fn insert_task(conn: &Connection, t: &Task) -> Result<i64> {
     conn.query_row(
-        "INSERT INTO tasks (id, title, date, anchor, project, priority, repeat, done, next, time, remind)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        "INSERT INTO tasks (id, title, date, anchor, project, priority, repeat, done, next, time, remind,
+            notes, steps)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title, date = excluded.date, anchor = excluded.anchor,
             project = excluded.project, priority = excluded.priority,
             repeat = excluded.repeat, done = excluded.done, next = excluded.next,
-            time = excluded.time, remind = excluded.remind
+            time = excluded.time, remind = excluded.remind,
+            notes = excluded.notes, steps = excluded.steps
          RETURNING id",
         params![
             (t.id != 0).then_some(t.id),
@@ -607,6 +769,9 @@ fn insert_task(conn: &Connection, t: &Task) -> Result<i64> {
             t.next,
             time_text(t.alarm.time),
             t.alarm.remind,
+            t.notes,
+            serde_json::to_string(&t.steps)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
         ],
         |r| r.get(0),
     )
@@ -644,6 +809,8 @@ mod tests {
             done: false,
             next: None,
             alarm: Alarm::default(),
+            notes: String::new(),
+            steps: Vec::new(),
         }
     }
 
@@ -684,6 +851,29 @@ mod tests {
         db.complete(&db.tasks().unwrap()[0], d("2026-12-20"))
             .unwrap();
         assert_eq!(db.tasks().unwrap()[0].date, d("2026-12-25"));
+    }
+
+    #[test]
+    fn a_repeat_keeps_the_notes_and_starts_its_steps_again() {
+        let mut db = Db::memory();
+        let step = |done| Step {
+            title: "Numbers".into(),
+            done,
+        };
+        db.save_task(&Task {
+            notes: "Ask Asha first".into(),
+            steps: vec![step(true)],
+            ..task("Report", "2026-12-20", Repeat::Daily)
+        })
+        .unwrap();
+        db.complete(&db.tasks().unwrap()[0], d("2026-12-20"))
+            .unwrap();
+        let tasks = db.tasks().unwrap();
+        assert_eq!(
+            (&*tasks[0].notes, &tasks[0].steps),
+            ("Ask Asha first", &vec![step(false)])
+        );
+        assert_eq!(tasks[1].steps, [step(true)]);
     }
 
     #[test]
@@ -731,6 +921,41 @@ mod tests {
             .unwrap();
         let members = Db::init(conn).unwrap().members().unwrap();
         assert_eq!((&*members[0].name, &*members[0].contact), ("Asha", ""));
+    }
+
+    #[test]
+    fn backups_are_daily_complete_and_limited() {
+        let root = std::env::temp_dir().join(format!("dayboard-backup-{}", std::process::id()));
+        let dir = backup_dir(&root.join("dayboard.db"));
+        let db = Db::open(&root.join("dayboard.db")).unwrap();
+        db.save_task(&task("Keep me", "2026-12-20", Repeat::Never))
+            .unwrap();
+        let at = |day: NaiveDate| day.and_hms_opt(9, 0, 0).unwrap();
+        let first = d("2026-12-01");
+        db.back_up(&dir, at(first)).unwrap();
+        db.back_up(&dir, at(first)).unwrap();
+        assert_eq!(backups(&dir), [first]);
+        let copy = Db::open(&dir.join("dayboard-2026-12-01.db")).unwrap();
+        assert_eq!(copy.tasks().unwrap(), db.tasks().unwrap());
+        drop(copy);
+
+        std::fs::write(dir.join("mine.db"), "").unwrap();
+        for day in first.iter_days().take(BACKUPS + 2) {
+            db.back_up(&dir, at(day)).unwrap();
+        }
+        let kept = backups(&dir);
+        assert_eq!((kept.len(), kept[0]), (BACKUPS, d("2026-12-03")));
+        assert!(dir.join("mine.db").exists(), "not ours to delete");
+
+        // A failure is reported, and the next check tries again.
+        let blocked = root.join("blocked");
+        std::fs::write(&blocked, "").unwrap();
+        let later = at(d("2027-01-01"));
+        assert!(db.back_up(&blocked, later).is_err());
+        db.back_up(&dir, later).unwrap();
+        assert_eq!(backups(&dir).last(), Some(&later.date()));
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

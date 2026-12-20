@@ -27,6 +27,8 @@ fn add(app: &mut App, title: &str, date: &str, change: impl FnOnce(&mut Task)) {
         done: false,
         next: None,
         alarm: Alarm::default(),
+        notes: String::new(),
+        steps: Vec::new(),
     };
     change(&mut task);
     app.db.save_task(&task).unwrap();
@@ -183,6 +185,33 @@ fn clicking_a_date_opens_its_week() {
     let mut app = empty();
     click(&mut app, "9");
     assert_eq!((app.mode, app.focus), (Mode::Week, d("2026-12-09")));
+    app.mode = Mode::Month;
+    click(&mut app, "Expand");
+    assert_eq!((app.mode, app.focus), (Mode::Week, d("2026-11-30")));
+}
+
+#[test]
+fn clicking_the_empty_part_of_a_day_adds_a_task_there() {
+    for (mode, label) in [(Mode::Month, "9"), (Mode::Week, "Wednesday")] {
+        let mut app = empty();
+        app.focus = d("2026-12-09");
+        app.mode = mode;
+        add(&mut app, "Lunch", "2026-12-09", |_| ());
+        ui(&mut app, |ui| {
+            let at = ui.find(label).unwrap().bounds().center();
+            ui.point_at(at + iced::Vector::new(0.0, 100.0));
+            let _ = ui.simulate(iced_test::simulator::click());
+        });
+        let editor = app.editor.as_ref().expect("a new task");
+        assert_eq!((editor.id, editor.date), (0, d("2026-12-09")));
+        assert_eq!(app.mode, mode);
+
+        // A task in the same day still opens itself.
+        let _ = app.update(Message::CloseEditor);
+        click(&mut app, "Lunch");
+        let _ = app.update(Message::Released);
+        assert_eq!(app.editor.as_ref().unwrap().title, "Lunch");
+    }
 }
 
 #[test]
@@ -357,6 +386,55 @@ fn action_items_record_who_and_can_be_undone() {
 }
 
 #[test]
+fn notes_are_kept_per_developer_newest_first() {
+    let (mut app, id) = with_member("Maya");
+    click(&mut app, "Add note");
+    let _ = app.update(Message::Save);
+    assert_eq!(app.editor.as_ref().unwrap().error, Some("Write a note."));
+    let typed = "Wants more backend work\nHappy with the team";
+    let paste = text_editor::Edit::Paste(std::sync::Arc::new(typed.into()));
+    let _ = app.update(Message::NoteText(text_editor::Action::Edit(paste)));
+    click(&mut app, "Save note");
+    let note = app.notes[0].clone();
+    assert_eq!((&*note.text, note.date), (typed, app.today));
+
+    for day in ["2026-12-01", "2026-12-08", "2026-12-15"] {
+        app.db
+            .save_note(&Note {
+                id: 0,
+                member: id,
+                date: d(day),
+                text: format!("Talk on {day}"),
+            })
+            .unwrap();
+    }
+    app.reload();
+    assert_eq!(app.notes[0], note);
+    ui(&mut app, |ui| {
+        assert!(ui.find("Talk on 2026-12-08").is_ok());
+        assert!(ui.find("Talk on 2026-12-01").is_err(), "folded away");
+    });
+    let _ = app.update(Message::ShowNotes(true));
+    ui(&mut app, |ui| {
+        assert!(ui.find("Talk on 2026-12-01").is_ok())
+    });
+
+    let _ = app.update(Message::EditNote(note.id));
+    assert_eq!(app.editor.as_ref().unwrap().note.text().trim(), typed);
+    click(&mut app, "Delete note");
+    assert_eq!(app.notes.len(), 3);
+    click(&mut app, "Undo");
+    assert_eq!(app.notes[0], note);
+
+    add_member(&mut app, "Asha");
+    ui(&mut app, |ui| {
+        assert!(ui.find("No notes from your 1:1s yet.").is_ok())
+    });
+    let _ = app.update(Message::DeleteMember(id));
+    assert!(app.notes.is_empty());
+}
+
+#[test]
 fn my_action_items_show_in_the_day_view() {
     let (mut app, member) = with_member("Maya");
     for (title, mine, due, done) in [
@@ -490,17 +568,24 @@ fn connect_to_gitlab_and_see_what_waits_for_review() {
     click(&mut app, "Connect");
     assert!(app.editor.is_none() && app.fetching && path.exists());
 
-    let answer = gitlab::fetch(app.gitlab.as_ref().unwrap(), &app.members);
+    let answer = gitlab::fetch(app.gitlab.as_ref().unwrap(), &app.members, Scope::Mine);
     let _ = app.update(Message::Fetched(app.request - 1, Err("old".into())));
     assert!(app.fetching, "an outdated answer is ignored");
     let _ = app.update(Message::Fetched(app.request, answer));
     ui(&mut app, |ui| {
         assert!(ui.find("1 to review").is_ok());
-        assert!(ui.find("1 merge request to review").is_ok());
+        assert!(ui.find("1 to review").is_ok());
         assert!(ui.find("Login validation").is_ok());
         assert!(ui.find("Opened 8 Dec").is_ok());
         assert!(ui.find("Review asked 17 Dec").is_ok());
         assert!(ui.find("@maya on GitLab").is_ok());
+        assert!(ui.find("1 failed pipeline").is_ok());
+        assert!(ui.find("Pipeline failed").is_ok());
+        assert!(ui.find("1 waiting on them").is_ok());
+        assert!(ui.find("Waiting on Maya").is_ok());
+        assert!(ui.find("Needs another look").is_ok());
+        assert!(ui.find("You requested changes").is_ok());
+        assert!(ui.find("1 unresolved comment").is_ok());
     });
 
     // Oldest first until told otherwise, and the choice is remembered.
@@ -542,6 +627,54 @@ fn connect_to_gitlab_and_see_what_waits_for_review() {
         0
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn merge_requests_can_be_filtered() {
+    let (mut app, _) = with_member("Maya");
+    let (url, _) = crate::gitlab::tests::server(crate::gitlab::tests::sample);
+    app.gitlab = Some(Config {
+        url,
+        token: "secret".into(),
+        newest_first: false,
+    });
+    let answer = |app: &App, scope| {
+        let fetched = gitlab::fetch(app.gitlab.as_ref().unwrap(), &app.members, scope);
+        Message::Fetched(app.request, fetched)
+    };
+    let message = answer(&app, Scope::Mine);
+    let _ = app.update(message);
+
+    click(&mut app, "Unresolved");
+    ui(&mut app, |ui| {
+        assert!(ui.find("Login validation").is_err());
+        assert!(ui.find("Nothing here matches the filter.").is_ok());
+        assert!(ui.find("Needs another look").is_ok());
+    });
+    click(&mut app, "Drafts");
+    ui(&mut app, |ui| {
+        assert!(ui.find("Needs another look").is_err());
+        assert!(ui.find("1 waiting on them").is_ok(), "still told");
+    });
+    click(&mut app, "Any status");
+
+    click(&mut app, "All");
+    assert!(app.fetching, "the others are asked for now");
+    ui(&mut app, |ui| {
+        assert!(ui.find("Other open").is_ok());
+        assert!(ui.find("No other open merge requests.").is_err());
+    });
+    let message = answer(&app, Scope::All);
+    let _ = app.update(message);
+    ui(&mut app, |ui| {
+        assert!(ui.find("Somebody else reviews this").is_ok());
+        assert!(ui.find("Login validation").is_ok());
+    });
+    click(&mut app, "For me");
+    assert!(!app.fetching);
+    ui(&mut app, |ui| {
+        assert!(ui.find("Somebody else reviews this").is_err())
+    });
 }
 
 #[test]
@@ -605,6 +738,223 @@ fn reminders_fire_once_and_again_after_moving() {
 }
 
 #[test]
+fn a_date_and_time_in_the_title_are_used_unless_told_otherwise() {
+    let mut app = empty();
+    let start = |app: &mut App, kind, title: &str| {
+        let _ = app.update(Message::New(kind, app.today));
+        let _ = app.update(Message::Title(title.into()));
+    };
+    start(&mut app, Kind::Task, "Send report tomorrow 5pm");
+    ui(&mut app, |ui| {
+        assert!(ui.find("“Send report” on Mon 21 Dec at 17:00").is_ok());
+    });
+    let _ = app.update(Message::Save);
+    let task = find(&app, "Send report");
+    assert_eq!(task.date, d("2026-12-21"));
+    assert_eq!(task.alarm.time, parse_time("17:00"));
+
+    start(&mut app, Kind::Task, "Watch Friday");
+    click(&mut app, "Keep as typed");
+    let _ = app.update(Message::Save);
+    assert_eq!(find(&app, "Watch Friday").date, app.today);
+
+    // A date picked by hand wins.
+    start(&mut app, Kind::Task, "Call Asha friday");
+    let _ = app.update(Message::Date(d("2026-12-30")));
+    let _ = app.update(Message::Save);
+    assert_eq!(find(&app, "Call Asha").date, d("2026-12-30"));
+
+    start(&mut app, Kind::Event, "Demo monday 3pm");
+    let _ = app.update(Message::Save);
+    let time = |t| parse_time(t).unwrap();
+    assert_eq!(app.events[0].time, Some((time("15"), time("16"))));
+
+    // Renaming an old task must not move it.
+    let _ = app.update(Message::Open(Kind::Task, task.id));
+    let _ = app.update(Message::Title("Send report friday".into()));
+    let _ = app.update(Message::Save);
+    assert_eq!(find(&app, "Send report friday").date, d("2026-12-21"));
+}
+
+#[test]
+fn tasks_have_notes_and_subtasks() {
+    let mut app = empty();
+    let _ = app.update(Message::New(Kind::Task, app.today));
+    let _ = app.update(Message::Title("Release".into()));
+    for step in ["Changelog", "Tag", "Announce"] {
+        let _ = app.update(Message::NewStep(step.into()));
+        if step != "Announce" {
+            let _ = app.update(Message::AddStep);
+        }
+    }
+    let _ = app.update(Message::ToggleStep(0));
+    let _ = app.update(Message::RemoveStep(1));
+    let paste = text_editor::Edit::Paste(std::sync::Arc::new("Ask Ops first".into()));
+    let _ = app.update(Message::NoteText(text_editor::Action::Edit(paste)));
+    let _ = app.update(Message::Save);
+    let task = find(&app, "Release");
+    let steps: Vec<_> = task.steps.iter().map(|s| (&*s.title, s.done)).collect();
+    // The last one was typed but never added.
+    assert_eq!(steps, [("Changelog", true), ("Announce", false)]);
+    app.mode = Mode::Day;
+    ui(&mut app, |ui| {
+        assert!(ui.find("1 of 2 subtasks").is_ok());
+        assert!(ui.find("Ask Ops first").is_ok());
+    });
+
+    // Opening and saving changes nothing, and undo brings everything back.
+    click(&mut app, "Release");
+    let _ = app.update(Message::Save);
+    assert_eq!(find(&app, "Release"), task);
+    click(&mut app, "Release");
+    let _ = app.update(Message::Delete);
+    let _ = app.update(Message::Undo);
+    assert_eq!(find(&app, "Release"), task);
+}
+
+#[test]
+fn search_finds_everything_and_opens_it() {
+    let (mut app, member) = with_member("Maya");
+    add(&mut app, "Cart budget", "2026-12-28", |_| ());
+    add(&mut app, "Old cart", "2026-12-20", |t| t.done = true);
+    add(&mut app, "Shopping", "2026-12-22", |t| {
+        t.notes = "cart wheels".into()
+    });
+    for (kind, title) in [
+        (Kind::Event, "Cart demo"),
+        (Kind::Work, "Cart page"),
+        (Kind::Action, "Read cart docs"),
+    ] {
+        let _ = app.update(Message::NewFor(kind, member));
+        let _ = app.update(Message::Title(title.into()));
+        let _ = app.update(Message::Date(d("2026-12-24")));
+        let _ = app.update(Message::Save);
+    }
+    app.db
+        .save_note(&Note {
+            id: 0,
+            member,
+            date: d("2026-12-19"),
+            text: "Went well\nCart is hard".into(),
+        })
+        .unwrap();
+    app.reload();
+
+    let _ = app.update(Message::Key(Key::Character("/".into()), Default::default()));
+    ui(&mut app, |ui| {
+        ui.click(iced_test::selector::id(SEARCH_INPUT)).unwrap();
+        ui.typewrite("c");
+    });
+    assert_eq!(app.search.as_deref(), Some("c"));
+    let _ = app.update(Message::Search("CART".into()));
+    let titles: Vec<_> = app.found().iter().map(|h| h.title).collect();
+    assert_eq!(
+        titles,
+        [
+            "Cart is hard",
+            "Shopping",
+            "Cart demo",
+            "Cart page",
+            "Read cart docs",
+            "Cart budget",
+            "Old cart"
+        ]
+    );
+    let press = |app: &mut App, key| {
+        let _ = app.update(Message::Key(Key::Named(key), Default::default()));
+        app.picked
+    };
+    assert_eq!(press(&mut app, Named::ArrowUp), 0);
+    assert_eq!(press(&mut app, Named::ArrowDown), 1);
+    let _ = app.update(Message::OpenPicked);
+    assert_eq!(app.editor.as_ref().unwrap().title, "Shopping");
+    let _ = app.update(Message::Escape);
+    let _ = app.update(Message::OpenSearch);
+    let _ = app.update(Message::Search("CART".into()));
+    for _ in 0..20 {
+        press(&mut app, Named::ArrowDown);
+    }
+    assert_eq!(app.picked, 6, "stops at the last one");
+    let _ = app.update(Message::Search("maya page".into()));
+    assert_eq!(app.picked, 0);
+    let _ = app.update(Message::OpenPicked);
+    let editor = app.editor.as_ref().unwrap();
+    assert_eq!((editor.kind, &*editor.title), (Kind::Work, "Cart page"));
+    assert!(app.search.is_none() && app.mode == Mode::Team);
+    let _ = app.update(Message::Escape);
+
+    let _ = app.update(Message::OpenSearch);
+    let _ = app.update(Message::Search("wheels".into()));
+    click(&mut app, "Shopping");
+    assert_eq!((app.mode, app.focus), (Mode::Day, d("2026-12-22")));
+    let _ = app.update(Message::Escape);
+
+    let _ = app.update(Message::OpenSearch);
+    let _ = app.update(Message::Search("nowhere".into()));
+    let _ = app.update(Message::OpenPicked);
+    assert!(app.editor.is_none());
+    let _ = app.update(Message::Escape);
+    assert!(app.search.is_none());
+
+    let _ = app.update(Message::Open(Kind::Task, 999));
+    assert!(app.error.is_some() && app.editor.is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_notification_can_be_snoozed_or_opened() {
+    use crate::reminders::{Reminder, due, interactive, run};
+    let mut app = empty();
+    // Snoozing counts from the real time.
+    let now = chrono::Local::now().naive_local();
+    let at = now + chrono::TimeDelta::minutes(5);
+    add(&mut app, "Pay $HOME & co", &at.date().to_string(), |t| {
+        t.alarm = Alarm {
+            time: parse_time(&at.format("%H:%M").to_string()),
+            remind: Some(15),
+        }
+    });
+    let shown = std::cell::RefCell::new(Vec::new());
+    let check = |app: &App, minutes| {
+        let now = now + chrono::TimeDelta::minutes(minutes);
+        run(&app.db, now, |r: &Reminder| {
+            shown.borrow_mut().push(r.clone());
+            Ok(())
+        })
+        .unwrap();
+        shown.take()
+    };
+    let first = check(&app, 0).remove(0);
+    let packed = interactive::pack(&first);
+    assert!(packed.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(interactive::unpack(&packed), Some(first.clone()));
+    assert_eq!(interactive::unpack("zz"), None);
+
+    assert_eq!(interactive::act(&app.db, &first.key, "10"), Ok(None));
+    assert!(check(&app, 9).is_empty());
+    let second = check(&app, 12).remove(0);
+    assert!(second.body.ends_with("minutes ago"), "{}", second.body);
+    assert!(check(&app, 13).is_empty(), "only once");
+    // Again, for longer, from the second notification.
+    assert_eq!(interactive::act(&app.db, &second.key, "60"), Ok(None));
+    assert!(check(&app, 58).is_empty());
+    assert_eq!(check(&app, 62).len(), 1);
+
+    let id = app.tasks[0].id;
+    let open = interactive::act(&app.db, &second.key, "default").unwrap();
+    assert_eq!(open, Some(Request::Open(Kind::Task, id)));
+    assert_eq!(interactive::act(&app.db, &first.key, ""), Ok(None));
+    let _ = app.update(Message::Asked(open.unwrap()));
+    assert_eq!(app.editor.as_ref().unwrap().id, id);
+
+    let _ = app.update(Message::CloseEditor);
+    assert_eq!(interactive::act(&app.db, &first.key, "10"), Ok(None));
+    let _ = app.update(Message::Toggle(id));
+    let later = now + chrono::TimeDelta::minutes(12);
+    assert!(due(&app.db, later).unwrap().is_empty(), "done");
+}
+
+#[test]
 fn repeating_events_remind_for_each_day_even_across_midnight() {
     let mut app = empty();
     let _ = app.update(Message::New(Kind::Event, app.today));
@@ -630,6 +980,8 @@ fn review_requests_are_announced_once_until_asked_again() {
     use crate::reminders::{Reminder, announce};
     let (mut app, member) = with_member("Leo");
     let fetched = |numbers: &[(i32, bool)]| Fetched {
+        waiting: Vec::new(),
+        others: None,
         accounts: [(member, Ok("leo".into()))].into(),
         reviews: numbers
             .iter()
@@ -641,6 +993,9 @@ fn review_requests_are_announced_once_until_asked_again() {
                 draft,
                 opened: chrono::Local::now(),
                 since: d("2026-12-20"),
+                verdict: None,
+                pipeline_failed: false,
+                unresolved: 0,
             })
             .collect(),
     };
@@ -667,6 +1022,8 @@ fn review_requests_are_announced_once_until_asked_again() {
 
     // An account GitLab could not find this time changes nothing.
     let unknown = Fetched {
+        waiting: Vec::new(),
+        others: None,
         accounts: [(member, Err("hidden".into()))].into(),
         reviews: Vec::new(),
     };
@@ -722,6 +1079,8 @@ fn settings_are_remembered() {
 fn review_requests_missed_while_off_do_not_pile_up() {
     let (mut app, member) = with_member("Leo");
     let fetched = |count: i32| Fetched {
+        waiting: Vec::new(),
+        others: None,
         accounts: [(member, Ok("leo".into()))].into(),
         reviews: (0..count)
             .map(|n| crate::gitlab::Review {
@@ -732,6 +1091,9 @@ fn review_requests_missed_while_off_do_not_pile_up() {
                 draft: false,
                 opened: chrono::Local::now(),
                 since: d("2026-12-20"),
+                verdict: None,
+                pipeline_failed: false,
+                unresolved: 0,
             })
             .collect(),
     };
@@ -952,6 +1314,24 @@ fn shots() {
     let _ = app.update(Message::Start("17:00".into()));
     let _ = app.update(Message::Repeat(Repeat::WEEKDAYS));
     shot(&app, "remind");
+    let _ = app.update(Message::New(Kind::Task, app.today));
+    let _ = app.update(Message::Title("Send report tomorrow 5pm".into()));
+    for step in ["Collect the numbers", "Write the summary"] {
+        let _ = app.update(Message::NewStep(step.into()));
+        let _ = app.update(Message::AddStep);
+    }
+    let _ = app.update(Message::ToggleStep(0));
+    shot(&app, "quick");
+    shot_at(&app, "quick-small", Size::new(1000.0, 640.0));
+    let _ = app.update(Message::CloseEditor);
+    let _ = app.update(Message::OpenSearch);
+    let _ = app.update(Message::Search("re".into()));
+    let _ = app.update(Message::Key(
+        Key::Named(Named::ArrowDown),
+        Default::default(),
+    ));
+    shot(&app, "search");
+    let _ = app.update(Message::CloseSearch);
     let _ = app.update(Message::New(Kind::Event, app.today));
     let _ = app.update(Message::Save);
     shot(&app, "event");
@@ -1036,6 +1416,22 @@ fn shots() {
             })
             .unwrap();
     }
+    for (day, text) in [
+        ("2026-12-07", "Settling in well. Reviews feel slow."),
+        (
+            "2026-12-14",
+            "Wants to try more backend work.\nAgreed to pair on the cart API.",
+        ),
+    ] {
+        app.db
+            .save_note(&Note {
+                id: 0,
+                member: 1,
+                date: d(day),
+                text: text.into(),
+            })
+            .unwrap();
+    }
     app.member = Some(1);
     app.reload();
     let (url, _) = crate::gitlab::tests::server(crate::gitlab::tests::sample);
@@ -1044,7 +1440,7 @@ fn shots() {
         token: "secret".into(),
         newest_first: true,
     });
-    app.fetched = gitlab::fetch(app.gitlab.as_ref().unwrap(), &app.members).unwrap();
+    app.fetched = gitlab::fetch(app.gitlab.as_ref().unwrap(), &app.members, Scope::Mine).unwrap();
     app.fetched_at = parse_time("17:40");
     for (title, days, number) in [
         ("AB-101: Search: add filters to the results page", 80, 201),
@@ -1080,6 +1476,14 @@ fn shots() {
     shot(&app, "team");
     shot_at(&app, "team-wide", Size::new(1860.0, 1000.0));
     shot_at(&app, "team-small", Size::new(1000.0, 640.0));
+    let mine = app.fetched.clone();
+    app.everyones = true;
+    app.fetched.others = gitlab::fetch(app.gitlab.as_ref().unwrap(), &app.members, Scope::All)
+        .unwrap()
+        .others;
+    shot_at(&app, "team-all", Size::new(1320.0, 1300.0));
+    app.everyones = false;
+    app.fetched = mine;
     for look in Look::ALL {
         app.look = look;
         for (name, mode) in [
@@ -1107,6 +1511,8 @@ fn shots() {
         app.work.iter().find(|w| w.blocker.is_some()).unwrap().id,
     ));
     shot(&app, "work");
+    let _ = app.update(Message::EditNote(app.notes[0].id));
+    shot(&app, "note");
 }
 
 #[test]

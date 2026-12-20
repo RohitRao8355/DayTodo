@@ -7,7 +7,9 @@ mod gitlab;
 mod link;
 mod model;
 mod paths;
+mod quick;
 mod reminders;
+mod search;
 mod settings;
 mod style;
 mod team;
@@ -34,6 +36,15 @@ fn main() -> ExitCode {
     }
     let request = match argument.as_deref() {
         Some("--new-task") => Request::NewTask,
+        // Waits with the notification and goes on as the window if clicked.
+        #[cfg(target_os = "linux")]
+        Some(reminders::interactive::ARGUMENT) => {
+            let packed = std::env::args().nth(2).unwrap_or_default();
+            match reminders::interactive::run(&path, &packed) {
+                Ok(Some(request)) => request,
+                answer => return finish(answer.map(drop)),
+            }
+        }
         _ => Request::Show,
     };
     let socket = link::path(&path);

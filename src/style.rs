@@ -2,7 +2,9 @@
 //! reserved for "today" and the primary action, and one for what is late.
 
 use crate::model::Priority;
-use iced::widget::{button, container, overlay::menu, pick_list, scrollable, text_input};
+use iced::widget::{
+    button, container, overlay::menu, pick_list, scrollable, text_editor, text_input,
+};
 use iced::{Background, Border, Color, Font, Shadow, Theme, Vector, border, color, theme};
 use std::cell::Cell;
 
@@ -322,6 +324,12 @@ pub fn danger(_: &Theme, status: button::Status) -> button::Style {
     )
 }
 
+/// Something that needs attention, also before the pointer is on it.
+pub fn warning(_: &Theme, status: button::Status) -> button::Style {
+    let tint = if hovered(status) { 0.24 } else { 0.14 };
+    plain(Some(c().late.scale_alpha(tint)), c().late)
+}
+
 /// One option out of several, such as the Month and Week switch.
 pub fn choice(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
@@ -443,7 +451,7 @@ pub fn check(color: Color, done: bool) -> impl Fn(&Theme, button::Status) -> but
     move |_, status| button::Style {
         background: Some(
             if done {
-                color.scale_alpha(0.7)
+                color
             } else if hovered(status) {
                 color.scale_alpha(0.35)
             } else {
@@ -497,6 +505,41 @@ pub fn input(_: &Theme, status: text_input::Status) -> text_input::Style {
         background: c().base.into(),
         border: border::rounded(6).color(line).width(1),
         icon: c().muted,
+        placeholder: c().muted,
+        value: c().text,
+        selection: c().event.scale_alpha(0.4),
+    }
+}
+
+/// Blends into the sidebar until it is used.
+pub fn side_input(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let style = input(theme, status);
+    match status {
+        text_input::Status::Focused { .. } => style,
+        _ => text_input::Style {
+            background: Color::TRANSPARENT.into(),
+            border: style
+                .border
+                .color(if status == text_input::Status::Hovered {
+                    c().line
+                } else {
+                    Color::TRANSPARENT
+                }),
+            ..style
+        },
+    }
+}
+
+/// Like `input`, for text of several lines.
+pub fn editor(_: &Theme, status: text_editor::Status) -> text_editor::Style {
+    let line = match status {
+        text_editor::Status::Focused { .. } => c().text,
+        text_editor::Status::Hovered => c().muted,
+        _ => c().line,
+    };
+    text_editor::Style {
+        background: c().base.into(),
+        border: border::rounded(6).color(line).width(1),
         placeholder: c().muted,
         value: c().text,
         selection: c().event.scale_alpha(0.4),

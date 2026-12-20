@@ -1,18 +1,23 @@
 //! Application state and everything that changes it.
 
 use crate::db::Db;
-use crate::gitlab::{self, Config, Fetched};
+use crate::gitlab::{self, Config, Fetched, Review, Scope};
 use crate::link::{self, Request};
 use crate::model::*;
+use crate::quick::{self, Quick};
+use crate::search;
 use crate::style::Look;
 use chrono::{Datelike, Days, Months, NaiveDate, NaiveTime, Timelike, Weekday};
 use iced::keyboard::{self, Key, key::Named};
-use iced::widget::operation::{self, AbsoluteOffset};
+use iced::widget::operation::{self, AbsoluteOffset, RelativeOffset};
+use iced::widget::text_editor;
 use iced::{Event as UiEvent, Point, Size, Subscription, Task as Command, event, mouse, window};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub const TITLE_INPUT: &str = "editor-title";
+pub const SEARCH_INPUT: &str = "search";
+pub const SEARCH_LIST: &str = "search-list";
 pub const SCHEDULE: &str = "day-schedule";
 /// Height of one hour in the day schedule.
 pub const HOUR: f32 = 52.0;
@@ -32,9 +37,38 @@ pub enum Kind {
     Event,
     Work,
     Action,
+    Note,
     Member,
     /// The connection settings: address in `title`, token in `contact`.
     Gitlab,
+}
+
+/// Which merge requests to list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Only {
+    Any,
+    Unresolved,
+    Draft,
+}
+
+impl Only {
+    pub const ALL: [Self; 3] = [Self::Any, Self::Unresolved, Self::Draft];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Only::Any => "Any status",
+            Only::Unresolved => "Unresolved",
+            Only::Draft => "Drafts",
+        }
+    }
+
+    pub fn includes(self, review: &Review) -> bool {
+        match self {
+            Only::Any => true,
+            Only::Unresolved => review.unresolved > 0,
+            Only::Draft => review.draft,
+        }
+    }
 }
 
 /// The open dialog. Text fields hold raw input until saved.
@@ -64,6 +98,12 @@ pub struct Editor {
     pub mine: bool,
     /// Email or username, or the GitLab access token.
     pub contact: String,
+    /// The text of a 1:1 note, or a task's notes.
+    pub note: text_editor::Content,
+    pub steps: Vec<Step>,
+    pub new_step: String,
+    /// Leave any date and time in the title where they are.
+    pub literal: bool,
 }
 
 impl Editor {
@@ -87,6 +127,47 @@ impl Editor {
             blocker: String::new(),
             mine: false,
             contact: String::new(),
+            note: text_editor::Content::new(),
+            steps: Vec::new(),
+            new_step: String::new(),
+            literal: false,
+        }
+    }
+
+    /// The date and time typed in a new item's title.
+    pub fn quick(&self, today: NaiveDate) -> Option<Quick> {
+        let reads = self.id == 0 && !self.literal && matches!(self.kind, Kind::Task | Kind::Event);
+        reads.then(|| quick::parse(&self.title, today))?
+    }
+
+    /// Moves them from the title to their own fields. Picking another date or
+    /// time after this wins, and the rest of the title is not read again.
+    fn settle(&mut self, today: NaiveDate) {
+        if let Some(quick) = self.quick(today) {
+            self.title = quick.title;
+            if let Some(date) = quick.date {
+                self.set_date(date);
+            }
+            if let Some(time) = quick.time {
+                self.start = time.format("%H:%M").to_string();
+            }
+            self.literal = true;
+        }
+    }
+
+    fn set_date(&mut self, date: NaiveDate) {
+        // "Weekly" on just the selected day follows the date.
+        if self.repeat == Repeat::Weekly(DaySet::only(self.date.weekday())) {
+            self.repeat = Repeat::Weekly(DaySet::only(date.weekday()));
+        }
+        self.date = date;
+        self.month = date;
+    }
+
+    fn add_step(&mut self) {
+        let title = std::mem::take(&mut self.new_step).trim().to_owned();
+        if !title.is_empty() {
+            self.steps.push(Step { title, done: false });
         }
     }
 
@@ -125,6 +206,7 @@ pub enum Deleted {
     Event(Event),
     Work(Work),
     Action(Action),
+    Note(Note),
 }
 
 impl Deleted {
@@ -134,6 +216,7 @@ impl Deleted {
             Deleted::Event(event) => &event.title,
             Deleted::Work(work) => &work.title,
             Deleted::Action(action) => &action.title,
+            Deleted::Note(note) => note.text.lines().next().unwrap_or_default(),
         }
     }
 }
@@ -158,6 +241,18 @@ pub enum Message {
     NewAt(NaiveDate, u32),
     EditEvent(i64),
     Title(String),
+    /// Do not read a date and time from the title.
+    KeepTitle,
+    NewStep(String),
+    AddStep,
+    ToggleStep(usize),
+    RemoveStep(usize),
+    OpenSearch,
+    Search(String),
+    OpenPicked,
+    CloseSearch,
+    /// Shows an item where it belongs, with its dialog.
+    Open(Kind, i64),
     Date(NaiveDate),
     PickerStep(i32),
     Project(Option<i64>),
@@ -186,15 +281,21 @@ pub enum Message {
     GitlabSettings,
     Refresh,
     NewestFirst(bool),
+    /// Also list merge requests that are not for the user to review.
+    Everyones(bool),
+    Only(Only),
     /// The answer to the numbered request.
     Fetched(u64, Result<Fetched, String>),
     OpenLink(String),
     AskDeleteMember,
     DeleteMember(i64),
-    /// Work or an action item for this member.
+    /// Work, an action item or a note for this member.
     NewFor(Kind, i64),
     EditWork(i64),
     EditAction(i64),
+    EditNote(i64),
+    NoteText(text_editor::Action),
+    ShowNotes(bool),
     SetStatus(i64, Status),
     ToggleAction(i64),
     ShowDone(bool),
@@ -226,6 +327,10 @@ pub struct App {
     pub new_project: String,
     pub confirm_project: Option<i64>,
     pub editor: Option<Editor>,
+    /// What is searched for, while the search is open.
+    pub search: Option<String>,
+    /// Which of the results the arrow keys are on.
+    pub picked: usize,
     pub drag: Option<Drag>,
     pub deleted: Option<Deleted>,
     pub error: Option<String>,
@@ -236,10 +341,19 @@ pub struct App {
     pub members: Vec<Member>,
     pub work: Vec<Work>,
     pub actions: Vec<Action>,
+    /// Newest first.
+    pub notes: Vec<Note>,
     /// The developer whose page is open.
     pub member: Option<i64>,
     pub confirm_member: bool,
     pub show_done: bool,
+    /// Older notes too, not only the latest.
+    pub show_notes: bool,
+    /// Also list merge requests that are not for the user to review.
+    pub everyones: bool,
+    pub only: Only,
+    /// The day of the latest backup, read when Settings opens.
+    pub last_backup: Option<NaiveDate>,
     pub window: Option<window::Id>,
     /// Where other launches can reach this one, unset in tests.
     pub socket: Option<PathBuf>,
@@ -275,6 +389,8 @@ impl App {
             new_project: String::new(),
             confirm_project: None,
             editor: None,
+            search: None,
+            picked: 0,
             drag: None,
             deleted: None,
             error: None,
@@ -288,9 +404,14 @@ impl App {
             members: Vec::new(),
             work: Vec::new(),
             actions: Vec::new(),
+            notes: Vec::new(),
             member: None,
             confirm_member: false,
             show_done: false,
+            show_notes: false,
+            everyones: false,
+            only: Only::Any,
+            last_backup: None,
             window: None,
             socket: None,
             reminders: None,
@@ -340,7 +461,12 @@ impl App {
         let request = self.request;
         let members = self.members.clone();
         let (send, receive) = iced::futures::channel::oneshot::channel();
-        std::thread::spawn(move || send.send(gitlab::fetch(&config, &members)));
+        let scope = if self.everyones {
+            Scope::All
+        } else {
+            Scope::Mine
+        };
+        std::thread::spawn(move || send.send(gitlab::fetch(&config, &members, scope)));
         Command::perform(receive, move |answer| {
             let answer = answer.unwrap_or_else(|_| Err("The GitLab check stopped early.".into()));
             Message::Fetched(request, answer)
@@ -487,11 +613,19 @@ impl App {
     }
 
     fn reload(&mut self) {
-        let team = (|| Ok((self.db.members()?, self.db.work()?, self.db.actions()?)))();
-        if let Some((members, work, actions)) = self.check(team) {
+        let team = (|| {
+            Ok((
+                self.db.members()?,
+                self.db.work()?,
+                self.db.actions()?,
+                self.db.notes()?,
+            ))
+        })();
+        if let Some((members, work, actions, notes)) = self.check(team) {
             self.members = members;
             self.work = work;
             self.actions = actions;
+            self.notes = notes;
             if !self.members.iter().any(|m| Some(m.id) == self.member) {
                 self.member = self.members.first().map(|m| m.id);
             }
@@ -531,6 +665,12 @@ impl App {
                 }
                 self.mode = mode;
                 self.tested = None;
+                if mode == Mode::Settings
+                    && let Some(path) = &self.reminders
+                {
+                    let dir = crate::db::backup_dir(path);
+                    self.last_backup = crate::db::backups(&dir).pop();
+                }
                 return self.scroll_schedule();
             }
             Message::OpenDay(day) => {
@@ -626,14 +766,46 @@ impl App {
                 }
             }
             Message::Title(title) => self.edit(|e| e.title = title),
-            Message::Date(date) => self.edit(|e| {
-                // "Weekly" on just the selected day follows the date.
-                if e.repeat == Repeat::Weekly(DaySet::only(e.date.weekday())) {
-                    e.repeat = Repeat::Weekly(DaySet::only(date.weekday()));
+            Message::Date(date) => {
+                let today = self.today;
+                self.edit(|e| {
+                    e.settle(today);
+                    e.set_date(date);
+                });
+            }
+            Message::KeepTitle => self.edit(|e| e.literal = true),
+            Message::NewStep(title) => self.edit(|e| e.new_step = title),
+            Message::AddStep => self.edit(Editor::add_step),
+            Message::ToggleStep(at) => self.edit(|e| {
+                if let Some(step) = e.steps.get_mut(at) {
+                    step.done = !step.done;
                 }
-                e.date = date;
-                e.month = date;
             }),
+            Message::RemoveStep(at) => self.edit(|e| {
+                if at < e.steps.len() {
+                    e.steps.remove(at);
+                }
+            }),
+            Message::OpenSearch => {
+                self.drag = None;
+                self.search = Some(String::new());
+                self.picked = 0;
+                return operation::focus(SEARCH_INPUT);
+            }
+            Message::Search(query) => {
+                self.search = Some(query);
+                self.picked = 0;
+                return operation::snap_to(SEARCH_LIST, RelativeOffset::START);
+            }
+            Message::OpenPicked => {
+                if let Some((kind, id)) =
+                    self.found().get(self.picked).map(|hit| (hit.kind, hit.id))
+                {
+                    return self.show_item(kind, id);
+                }
+            }
+            Message::CloseSearch => self.search = None,
+            Message::Open(kind, id) => return self.show_item(kind, id),
             Message::PickerStep(by) => self.edit(|e| e.month = step_month(e.month, by)),
             Message::Project(project) => self.edit(|e| e.project = project),
             Message::Priority(priority) => self.edit(|e| e.priority = priority),
@@ -643,7 +815,13 @@ impl App {
                     *days = days.toggled(day);
                 }
             }),
-            Message::Start(start) => self.edit(|e| e.start = start),
+            Message::Start(start) => {
+                let today = self.today;
+                self.edit(|e| {
+                    e.settle(today);
+                    e.start = start;
+                });
+            }
             Message::End(end) => self.edit(|e| e.end = end),
             Message::Save => return self.save(),
             Message::Delete => self.delete(),
@@ -654,6 +832,7 @@ impl App {
                     Some(Deleted::Event(event)) => self.db.save_event(&event),
                     Some(Deleted::Work(work)) => self.db.save_work(&work),
                     Some(Deleted::Action(action)) => self.db.save_action(&action),
+                    Some(Deleted::Note(note)) => self.db.save_note(&note),
                     None => return Command::none(),
                 };
                 self.stored(result);
@@ -692,7 +871,10 @@ impl App {
             }
             Message::Released => return self.release(),
             Message::Escape => {
-                if self.drag.take().is_none() && self.editor.take().is_none() {
+                if self.drag.take().is_none()
+                    && self.editor.take().is_none()
+                    && self.search.take().is_none()
+                {
                     self.confirm_project = None;
                 }
             }
@@ -750,6 +932,15 @@ impl App {
                     }
                 }
             }
+            Message::Everyones(everyones) => {
+                let changed = self.everyones != everyones;
+                self.everyones = everyones;
+                // The others are only asked for once they are wanted.
+                if changed && everyones {
+                    return self.refresh();
+                }
+            }
+            Message::Only(only) => self.only = only,
             Message::Fetched(request, answer) => {
                 if request == self.request {
                     self.fetching = false;
@@ -772,6 +963,7 @@ impl App {
                 self.member = Some(id);
                 self.confirm_member = false;
                 self.show_done = false;
+                self.show_notes = false;
             }
             Message::AskDeleteMember => self.confirm_member = true,
             Message::DeleteMember(id) => {
@@ -782,9 +974,11 @@ impl App {
                 self.stored(result);
             }
             Message::NewFor(kind, member) => {
+                // Notes are about today; the rest is due in a week.
+                let days = if kind == Kind::Note { 0 } else { 7 };
                 return self.open(Editor {
                     member,
-                    ..Editor::blank(kind, self.today + Days::new(7))
+                    ..Editor::blank(kind, self.today + Days::new(days))
                 });
             }
             Message::EditWork(id) => {
@@ -814,6 +1008,18 @@ impl App {
                     });
                 }
             }
+            Message::EditNote(id) => {
+                if let Some(note) = self.notes.iter().find(|n| n.id == id) {
+                    return self.open(Editor {
+                        id,
+                        member: note.member,
+                        note: text_editor::Content::with_text(&note.text),
+                        ..Editor::blank(Kind::Note, note.date)
+                    });
+                }
+            }
+            Message::NoteText(action) => self.edit(|e| e.note.perform(action)),
+            Message::ShowNotes(show) => self.show_notes = show,
             Message::SetStatus(id, status) => {
                 if let Some(work) = self.work.iter().find(|w| w.id == id) {
                     let result = self.db.save_work(&Work {
@@ -837,8 +1043,12 @@ impl App {
             Message::Blocker(reason) => self.edit(|e| e.blocker = reason),
             Message::Asked(request) => {
                 // Do not throw away a dialog that is being filled in.
-                if request == Request::NewTask && self.editor.is_none() {
-                    let _ = self.update(Message::New(Kind::Task, self.today));
+                if self.editor.is_none() {
+                    let _ = match request {
+                        Request::Show => Command::none(),
+                        Request::NewTask => self.update(Message::New(Kind::Task, self.today)),
+                        Request::Open(kind, id) => self.show_item(kind, id),
+                    };
                 }
                 // Wayland does not let a window raise itself, but a new one
                 // opens in front. It shows this same state.
@@ -912,8 +1122,70 @@ impl App {
         operation::scroll_to(SCHEDULE, AbsoluteOffset { x: 0.0, y })
     }
 
+    /// Goes to where an item belongs and opens it.
+    fn show_item(&mut self, kind: Kind, id: i64) -> Command<Message> {
+        // It may come from a notification about something saved elsewhere.
+        self.reload();
+        self.search = None;
+        let day = match kind {
+            Kind::Task => self.task(id).map(|t| t.date),
+            Kind::Event => self.events.iter().find(|e| e.id == id).map(|e| {
+                if e.occurs_on(self.today) {
+                    self.today
+                } else {
+                    e.date
+                }
+            }),
+            _ => None,
+        };
+        let member = match kind {
+            Kind::Work => self.work.iter().find(|w| w.id == id).map(|w| w.member),
+            Kind::Action => self.actions.iter().find(|a| a.id == id).map(|a| a.member),
+            Kind::Note => self.notes.iter().find(|n| n.id == id).map(|n| n.member),
+            _ => None,
+        };
+        if let Some(day) = day {
+            self.focus = day;
+            self.mode = Mode::Day;
+        } else if let Some(member) = member {
+            self.mode = Mode::Team;
+            let _ = self.update(Message::SelectMember(member));
+        } else {
+            self.error = Some("That item has been deleted.".into());
+            return Command::none();
+        }
+        let dialog = match kind {
+            Kind::Event => self.update(Message::EditEvent(id)),
+            Kind::Work => self.update(Message::EditWork(id)),
+            Kind::Action => self.update(Message::EditAction(id)),
+            Kind::Note => self.update(Message::EditNote(id)),
+            _ => self.open_task(id),
+        };
+        Command::batch([self.scroll_schedule(), dialog])
+    }
+
+    fn open_task(&mut self, id: i64) -> Command<Message> {
+        let Some(task) = self.task(id).cloned() else {
+            return Command::none();
+        };
+        self.open(Editor {
+            id: task.id,
+            title: task.title.clone(),
+            project: task.project,
+            priority: task.priority,
+            repeat: task.repeat,
+            start: alarm_text(task.alarm),
+            remind: task.alarm.time.map_or(Some(30), |_| task.alarm.remind),
+            note: text_editor::Content::with_text(&task.notes),
+            steps: task.steps.clone(),
+            task: Some(task.clone()),
+            ..Editor::blank(Kind::Task, task.date)
+        })
+    }
+
     fn open(&mut self, editor: Editor) -> Command<Message> {
         self.drag = None;
+        self.search = None;
         self.deleted = None;
         self.editor = Some(editor);
         operation::focus(TITLE_INPUT)
@@ -934,17 +1206,7 @@ impl App {
             return Command::none();
         };
         if !drag.active {
-            return self.open(Editor {
-                id: task.id,
-                title: task.title.clone(),
-                project: task.project,
-                priority: task.priority,
-                repeat: task.repeat,
-                task: Some(task.clone()),
-                start: alarm_text(task.alarm),
-                remind: task.alarm.time.map_or(Some(30), |_| task.alarm.remind),
-                ..Editor::blank(Kind::Task, task.date)
-            });
+            return self.open_task(task.id);
         }
         if let Some(day) = drag.over
             && day != task.date
@@ -962,12 +1224,20 @@ impl App {
         if editor.kind == Kind::Gitlab {
             return self.save_gitlab();
         }
-        let title = editor.title.trim().to_owned();
+        editor.settle(self.today);
+        // Typed but not added yet.
+        editor.add_step();
+        // A note has no title, only text.
+        let title = if editor.kind == Kind::Note {
+            editor.note.text().trim().to_owned()
+        } else {
+            editor.title.trim().to_owned()
+        };
         if title.is_empty() {
-            editor.error = Some(if editor.kind == Kind::Member {
-                "Enter a name."
-            } else {
-                "Enter a title."
+            editor.error = Some(match editor.kind {
+                Kind::Member => "Enter a name.",
+                Kind::Note => "Write a note.",
+                _ => "Enter a title.",
             });
             return Command::none();
         }
@@ -1003,6 +1273,8 @@ impl App {
                     done: old.is_some_and(|t| t.done),
                     next: old.and_then(|t| t.next),
                     alarm,
+                    notes: editor.note.text().trim_end().to_owned(),
+                    steps: editor.steps.clone(),
                 })
             }
             Kind::Event => {
@@ -1052,6 +1324,12 @@ impl App {
                     alarm,
                 })
             }
+            Kind::Note => self.db.save_note(&Note {
+                id: editor.id,
+                member: editor.member,
+                date,
+                text: title,
+            }),
             Kind::Member => self.db.save_member(&Member {
                 id: editor.id,
                 name: title,
@@ -1106,6 +1384,14 @@ impl App {
                     .map(Deleted::Action),
                 self.db.delete_action(editor.id),
             ),
+            Kind::Note => (
+                self.notes
+                    .iter()
+                    .find(|n| n.id == editor.id)
+                    .cloned()
+                    .map(Deleted::Note),
+                self.db.delete_note(editor.id),
+            ),
             // Developers are removed on their page, after a confirmation.
             Kind::Member => return,
             Kind::Gitlab => return self.disconnect(),
@@ -1123,6 +1409,17 @@ impl App {
                 operation::focus_next()
             };
         }
+        if self.search.is_some() {
+            let last = self.found().len().min(search::MOST).saturating_sub(1);
+            self.picked = match key {
+                Key::Named(Named::ArrowUp) => self.picked.saturating_sub(1),
+                Key::Named(Named::ArrowDown) => last.min(self.picked + 1),
+                _ => return Command::none(),
+            };
+            // As far down the list as the result is in it, so always in sight.
+            let y = self.picked as f32 / last.max(1) as f32;
+            return operation::snap_to(SEARCH_LIST, RelativeOffset { x: 0.0, y });
+        }
         if self.editor.is_some() || modifiers.command() || modifiers.alt() {
             return Command::none();
         }
@@ -1137,6 +1434,7 @@ impl App {
             Key::Character("p") => Message::Show(Mode::Team),
             Key::Character("s") => Message::Show(Mode::Settings),
             Key::Character("t") => Message::GoToday,
+            Key::Character("/") => Message::OpenSearch,
             _ => return Command::none(),
         };
         self.update(message)

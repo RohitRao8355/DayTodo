@@ -16,6 +16,7 @@ ureq = { version = "3.6.0", features = ["json", "platform-verifier"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3.9", features = ["blocking"] }
+zbus = "5.19.0"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.8.1"

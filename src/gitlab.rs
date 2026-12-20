@@ -1,11 +1,11 @@
-//! Reads merge requests waiting for the user's review from a GitLab server.
+//! Reads the team's merge requests that the user reviews from a GitLab server.
 //! Only ever sends GET requests.
 
 use crate::model::Member;
 use chrono::{DateTime, Local, NaiveDate};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -80,7 +80,7 @@ pub fn clean_url(input: &str) -> Option<String> {
     valid.then(|| url.to_owned())
 }
 
-/// A merge request waiting for the user's review.
+/// An open merge request by someone on the team.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Review {
     pub member: i64,
@@ -92,12 +92,21 @@ pub struct Review {
     pub opened: DateTime<Local>,
     /// When the review was requested, or failing that when it was opened.
     pub since: NaiveDate,
+    /// What the user said, once they have reviewed it.
+    pub verdict: Option<&'static str>,
+    pub pipeline_failed: bool,
+    /// Comment threads, from anyone, that are still open.
+    pub unresolved: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Fetched {
-    /// Oldest first.
+    /// Those that need the user's review, oldest first.
     pub reviews: Vec<Review>,
+    /// Those the user has reviewed and the developer has to act on.
+    pub waiting: Vec<Review>,
+    /// Their other open ones, or `None` if those were not asked for.
+    pub others: Option<Vec<Review>>,
     /// GitLab username by member, or why none was found.
     pub accounts: HashMap<i64, Result<String, String>>,
 }
@@ -135,6 +144,29 @@ struct Reviewer {
     created_at: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct Details {
+    head_pipeline: Option<Pipeline>,
+}
+
+#[derive(Deserialize)]
+struct Pipeline {
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct Discussion {
+    notes: Vec<Comment>,
+}
+
+#[derive(Deserialize)]
+struct Comment {
+    #[serde(default)]
+    resolvable: bool,
+    #[serde(default)]
+    resolved: bool,
+}
+
 enum Failure {
     /// The server answered with this status.
     Status(u16),
@@ -155,6 +187,24 @@ impl From<Failure> for String {
             Failure::Status(code) => format!("GitLab answered with error {code}."),
             Failure::Other(message) => message,
         }
+    }
+}
+
+impl MergeRequest {
+    fn path(&self) -> String {
+        format!("projects/{}/merge_requests/{}", self.project_id, self.iid)
+    }
+}
+
+const APPROVED: &str = "You approved";
+
+/// A project may hide its pipelines or comments. That must not hide the merge
+/// request as well, so it counts as nothing to report.
+fn allowed<T>(answer: Result<T, Failure>) -> Result<Option<T>, Failure> {
+    match answer {
+        Ok(value) => Ok(Some(value)),
+        Err(Failure::Status(403 | 404)) => Ok(None),
+        Err(failure) => Err(failure),
     }
 }
 
@@ -221,29 +271,123 @@ impl Client<'_> {
         Ok(users.into_iter().next())
     }
 
-    /// When the review was requested, or `None` if `me` has already reviewed.
-    fn waiting_since(&self, mr: &MergeRequest, me: i64) -> Result<Option<String>, Failure> {
-        let path = format!(
-            "projects/{}/merge_requests/{}/reviewers",
-            mr.project_id, mr.iid
-        );
+    /// What `me` said, if they have reviewed, and when the review was requested.
+    fn my_review(
+        &self,
+        mr: &MergeRequest,
+        me: i64,
+    ) -> Result<(Option<&'static str>, String), Failure> {
+        let path = format!("{}/reviewers", mr.path());
         let reviewers: Vec<Reviewer> = match self.get(&path, &[]) {
             Ok(reviewers) => reviewers,
             // Older servers cannot say, so show it rather than hide it.
-            Err(Failure::Status(404)) => return Ok(Some(mr.created_at.clone())),
+            Err(Failure::Status(404)) => return Ok((None, mr.created_at.clone())),
             Err(failure) => return Err(failure),
         };
         Ok(match reviewers.into_iter().find(|r| r.user.id == me) {
-            Some(r) if matches!(&*r.state, "approved" | "reviewed" | "requested_changes") => None,
-            Some(r) => Some(r.created_at.unwrap_or_else(|| mr.created_at.clone())),
-            None => Some(mr.created_at.clone()),
+            Some(r) => (
+                match &*r.state {
+                    "approved" => Some(APPROVED),
+                    "reviewed" => Some("You reviewed"),
+                    "requested_changes" => Some("You requested changes"),
+                    _ => None,
+                },
+                r.created_at.unwrap_or_else(|| mr.created_at.clone()),
+            ),
+            None => (None, mr.created_at.clone()),
         })
+    }
+
+    /// Open merge requests with this `reviewer_id` or `author_id`.
+    fn open_requests(&self, role: &str, user: i64) -> Result<Vec<MergeRequest>, Failure> {
+        let user = user.to_string();
+        let mut all = Vec::new();
+        for page in 1..=10 {
+            let found: Vec<MergeRequest> = self.get(
+                "merge_requests",
+                &[
+                    ("scope", "all"),
+                    ("state", "opened"),
+                    (role, &user),
+                    ("per_page", "100"),
+                    ("page", &page.to_string()),
+                ],
+            )?;
+            let last = found.len() < 100;
+            all.extend(found);
+            if last {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    fn review(
+        &self,
+        mr: MergeRequest,
+        member: i64,
+        verdict: Option<&'static str>,
+        since: &str,
+        details: bool,
+    ) -> Result<Review, Failure> {
+        Ok(Review {
+            member,
+            verdict,
+            pipeline_failed: details && self.pipeline_failed(&mr)?,
+            unresolved: if details { self.unresolved(&mr)? } else { 0 },
+            opened: local_time(&mr.created_at),
+            since: local_time(since).date_naive(),
+            reference: mr
+                .references
+                .map_or_else(|| format!("!{}", mr.iid), |r| r.full),
+            title: mr.title,
+            url: mr.web_url,
+            draft: mr.draft,
+        })
+    }
+
+    /// Whether the latest pipeline failed.
+    fn pipeline_failed(&self, mr: &MergeRequest) -> Result<bool, Failure> {
+        let details: Option<Details> = allowed(self.get(&mr.path(), &[]))?;
+        Ok(details
+            .and_then(|d| d.head_pipeline)
+            .is_some_and(|p| p.status == "failed"))
+    }
+
+    /// How many comment threads are still open.
+    fn unresolved(&self, mr: &MergeRequest) -> Result<usize, Failure> {
+        let path = format!("{}/discussions", mr.path());
+        let mut open = 0;
+        for page in 1..=10 {
+            let query = [("per_page", "100"), ("page", &page.to_string())];
+            let found: Vec<Discussion> = allowed(self.get(&path, &query))?.unwrap_or_default();
+            open += found
+                .iter()
+                .filter(|d| d.notes.iter().any(|n| n.resolvable && !n.resolved))
+                .count();
+            if found.len() < 100 {
+                break;
+            }
+        }
+        Ok(open)
     }
 }
 
-/// Blocking. Finds each member's open merge requests that still need a review
-/// from the owner of the token.
-pub fn fetch(config: &Config, members: &[Member]) -> Result<Fetched, String> {
+/// How much to ask GitLab for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Only what still needs the user's review, without pipelines and comments,
+    /// which take two more requests for each merge request.
+    New,
+    /// Everything the user reviews.
+    Mine,
+    /// Every open merge request of the team.
+    All,
+}
+
+/// Blocking. Finds each member's open merge requests that the owner of the
+/// token reviews, and with `Scope::All` their other open ones as well.
+pub fn fetch(config: &Config, members: &[Member], scope: Scope) -> Result<Fetched, String> {
     let agent: Agent = Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .http_status_as_error(false)
@@ -261,6 +405,7 @@ pub fn fetch(config: &Config, members: &[Member]) -> Result<Fetched, String> {
     let me: User = client.get("user", &[])?;
 
     let mut fetched = Fetched::default();
+    let mut others = Vec::new();
     let mut authors: HashMap<i64, i64> = HashMap::new();
     for member in members.iter().filter(|m| !m.contact.trim().is_empty()) {
         let account = client.account(member);
@@ -275,43 +420,41 @@ pub fn fetch(config: &Config, members: &[Member]) -> Result<Fetched, String> {
         return Ok(fetched);
     }
 
-    let reviewer = me.id.to_string();
-    for page in 1..=10 {
-        let found: Vec<MergeRequest> = client.get(
-            "merge_requests",
-            &[
-                ("scope", "all"),
-                ("state", "opened"),
-                ("reviewer_id", &reviewer),
-                ("per_page", "100"),
-                ("page", &page.to_string()),
-            ],
-        )?;
-        let last = found.len() < 100;
-        for mr in found {
-            let Some(&member) = authors.get(&mr.author.id) else {
-                continue;
-            };
-            let Some(since) = client.waiting_since(&mr, me.id)? else {
-                continue;
-            };
-            fetched.reviews.push(Review {
-                member,
-                opened: local_time(&mr.created_at),
-                since: local_time(&since).date_naive(),
-                reference: mr
-                    .references
-                    .map_or_else(|| format!("!{}", mr.iid), |r| r.full),
-                title: mr.title,
-                url: mr.web_url,
-                draft: mr.draft,
-            });
+    let details = scope != Scope::New;
+    let mut mine = HashSet::new();
+    for mr in client.open_requests("reviewer_id", me.id)? {
+        let Some(&member) = authors.get(&mr.author.id) else {
+            continue;
+        };
+        mine.insert((mr.project_id, mr.iid));
+        let (verdict, since) = client.my_review(&mr, me.id)?;
+        if verdict.is_some() && !details {
+            continue;
         }
-        if last {
-            break;
+        let review = client.review(mr, member, verdict, &since, details)?;
+        if verdict.is_none() {
+            fetched.reviews.push(review);
+        } else if verdict != Some(APPROVED) || review.pipeline_failed || review.unresolved > 0 {
+            fetched.waiting.push(review);
+        } else if scope == Scope::All {
+            // Approved with nothing to fix is not waiting for changes.
+            others.push(review);
         }
     }
+    if scope == Scope::All {
+        for (&author, &member) in &authors {
+            for mr in client.open_requests("author_id", author)? {
+                if !mine.contains(&(mr.project_id, mr.iid)) {
+                    let since = mr.created_at.clone();
+                    others.push(client.review(mr, member, None, &since, true)?);
+                }
+            }
+        }
+        others.sort_by_key(|r| r.opened);
+        fetched.others = Some(others);
+    }
     fetched.reviews.sort_by_key(|r| r.opened);
+    fetched.waiting.sort_by_key(|r| r.opened);
     Ok(fetched)
 }
 
@@ -395,7 +538,7 @@ pub mod tests {
                 "created_at":"2026-12-{:02}T12:00:00Z",
                 "references":{{"full":"web/app!{iid}"}}}}"#,
                 // Numbers do not follow dates, so sorting has work to do.
-                [8, 9, 18, 11, 10][iid - 1]
+                [8, 9, 18, 11, 10, 7, 6][iid - 1]
             )
         };
         let reviewer = |state: &str, at: &str| {
@@ -418,17 +561,38 @@ pub mod tests {
                 r#"[{"id":12,"username":"dev","name":"Somebody Else"}]"#.into()
             }
             p if p.contains("users?username=") => "[]".into(),
+            p if p.contains("author_id=10&") => format!(
+                "[{},{},{}]",
+                mr(1, 10, "Login validation"),
+                mr(2, 10, "Already approved"),
+                mr(7, 10, "Somebody else reviews this")
+            ),
+            p if p.contains("author_id=") => "[]".into(),
             p if p.starts_with("/api/v4/merge_requests?") => format!(
-                "[{},{},{},{},{}]",
+                "[{},{},{},{},{},{}]",
                 mr(1, 10, "Login validation"),
                 mr(2, 10, "Already approved"),
                 mr(3, 11, "Order history"),
                 mr(4, 55, "Not a mentee"),
-                mr(5, 11, "From an older server")
+                mr(5, 11, "From an older server"),
+                mr(6, 10, "Needs another look")
             ),
             p if p.ends_with("/1/reviewers") => reviewer("unreviewed", "2026-12-17T12:00:00Z"),
             p if p.ends_with("/2/reviewers") => reviewer("approved", "2026-12-11T12:00:00Z"),
             p if p.ends_with("/3/reviewers") => reviewer("unreviewed", "2026-12-19T12:00:00Z"),
+            p if p.ends_with("/6/reviewers") => {
+                reviewer("requested_changes", "2026-12-12T12:00:00Z")
+            }
+            p if p.ends_with("/merge_requests/1") => {
+                r#"{"head_pipeline":{"status":"failed"}}"#.into()
+            }
+            p if p.ends_with("/merge_requests/6") => r#"{"head_pipeline":null}"#.into(),
+            // One open thread, one resolved, and a plain comment.
+            p if p.contains("/6/discussions?") => r#"[
+                {"notes":[{"resolvable":true,"resolved":false},{"resolvable":true,"resolved":false}]},
+                {"notes":[{"resolvable":true,"resolved":true}]},
+                {"notes":[{"resolvable":false}]}]"#
+                .into(),
             _ => return (404, "{}".into()),
         };
         (200, body)
@@ -460,7 +624,7 @@ pub mod tests {
             member(4, "Nobody", "@nobody"),
             member(5, "No contact", ""),
         ];
-        let fetched = fetch(&config(url, "secret"), &members).unwrap();
+        let fetched = fetch(&config(url, "secret"), &members, Scope::Mine).unwrap();
 
         let found: Vec<_> = fetched
             .reviews
@@ -476,6 +640,17 @@ pub mod tests {
             ]
         );
         assert_eq!(fetched.reviews[0].reference, "web/app!1");
+        assert!(fetched.reviews[0].pipeline_failed);
+        assert!(!fetched.reviews[1].pipeline_failed, "hidden from us");
+
+        // Approved without anything left to fix is nobody's to act on.
+        assert_eq!(fetched.waiting.len(), 1);
+        let waiting = &fetched.waiting[0];
+        assert_eq!(
+            (waiting.member, &*waiting.title, waiting.unresolved),
+            (1, "Needs another look", 1)
+        );
+        assert_eq!(waiting.verdict, Some("You requested changes"));
 
         // Same username as the address, but a different person's name.
         assert!(fetched.accounts[&3].is_err());
@@ -493,13 +668,62 @@ pub mod tests {
     }
 
     #[test]
+    fn an_approved_request_with_open_comments_waits_for_the_developer() {
+        let (url, _) = server(|path| {
+            if path.contains("/2/discussions?") {
+                let open = r#"[{"notes":[{"resolvable":true,"resolved":false}]}]"#;
+                return (200, open.into());
+            }
+            sample(path)
+        });
+        let members = [member(1, "Maya", "maya@example.com")];
+        let fetched = fetch(&config(url, "secret"), &members, Scope::Mine).unwrap();
+        assert!(
+            fetched
+                .waiting
+                .iter()
+                .any(|r| r.title == "Already approved")
+        );
+    }
+
+    #[test]
+    fn all_adds_the_rest_without_repeating_mine() {
+        let (url, _) = server(sample);
+        let members = [member(1, "Maya", "maya@example.com")];
+        let config = config(url, "secret");
+        let mine = fetch(&config, &members, Scope::Mine).unwrap();
+        assert_eq!(mine.others, None);
+        let all = fetch(&config, &members, Scope::All).unwrap();
+        assert_eq!((&all.reviews, &all.waiting), (&mine.reviews, &mine.waiting));
+        let others = all.others.unwrap();
+        let titles: Vec<_> = others.iter().map(|r| (&*r.title, r.verdict)).collect();
+        assert_eq!(
+            titles,
+            [
+                ("Somebody else reviews this", None),
+                ("Already approved", Some(APPROVED)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_background_check_asks_only_for_what_it_announces() {
+        let (url, seen) = server(sample);
+        let members = [member(1, "Maya", "maya@example.com")];
+        let fetched = fetch(&config(url, "secret"), &members, Scope::New).unwrap();
+        assert_eq!((fetched.reviews.len(), fetched.waiting.len()), (1, 0));
+        let seen = seen.lock().unwrap();
+        assert!(!seen.iter().any(|r| r.contains("/discussions")));
+    }
+
+    #[test]
     fn failures_say_what_to_fix() {
         let (url, _) = server(sample);
-        let error = fetch(&config(url, "wrong"), &[]).unwrap_err();
+        let error = fetch(&config(url, "wrong"), &[], Scope::Mine).unwrap_err();
         assert!(error.contains("token"), "{error}");
 
         let (url, seen) = server(|_| (302, String::new()));
-        let error = fetch(&config(url, "secret"), &[]).unwrap_err();
+        let error = fetch(&config(url, "secret"), &[], Scope::Mine).unwrap_err();
         assert!(error.contains("redirected"), "{error}");
         assert_eq!(
             seen.lock().unwrap().len(),
@@ -508,7 +732,7 @@ pub mod tests {
         );
 
         let (url, _) = server(|_| (200, "<html>".into()));
-        let error = fetch(&config(url, "secret"), &[]).unwrap_err();
+        let error = fetch(&config(url, "secret"), &[], Scope::Mine).unwrap_err();
         assert!(error.contains("did not look like GitLab"), "{error}");
     }
 

@@ -179,6 +179,8 @@ mod tests {
                 done,
                 next: None,
                 alarm: Alarm::default(),
+                notes: String::new(),
+                steps: Vec::new(),
             })
             .unwrap();
         };
