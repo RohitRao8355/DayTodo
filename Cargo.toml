@@ -1,6 +1,6 @@
 [package]
 name = "daytodo"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "A day planner for the desktop, with a page for each developer you mentor"
 repository = "https://github.com/RohitRao8355/dayboard"
