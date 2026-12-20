@@ -6,6 +6,11 @@ events. Everything is stored locally in SQLite.
 
 ![The Team page: merge requests to review, work and 1:1 items](docs/team.png)
 
+**Watch the one-minute tour** (with sound): what the Team page, 1:1 agenda,
+weekly report, hour planning, search and typed dates do.
+
+[![Play the Daytodo tour video](docs/demo.png)](docs/daytodo-demo.mp4)
+
 ## Install
 
 | System | Download |
