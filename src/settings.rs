@@ -31,10 +31,10 @@ impl App {
             "Notifications",
             ABOUT_NOTIFICATIONS,
             notify.on,
-            Notify {
+            Message::Notify(Notify {
                 on: !notify.on,
                 ..notify
-            },
+            }),
         )]
         .spacing(4);
         if notify.on {
@@ -43,19 +43,19 @@ impl App {
                     "Deadlines and events",
                     "The reminders you set on tasks, events, work and 1:1 items.",
                     notify.deadlines,
-                    Notify {
+                    Message::Notify(Notify {
                         deadlines: !notify.deadlines,
                         ..notify
-                    },
+                    }),
                 ))
                 .push(switch(
                     "Review requests",
                     "When a developer on your team asks for your review in GitLab.",
                     notify.reviews,
-                    Notify {
+                    Message::Notify(Notify {
                         reviews: !notify.reviews,
                         ..notify
-                    },
+                    }),
                 ));
             let mut test = row![
                 button(text("Send a test notification").size(14))
@@ -76,6 +76,7 @@ impl App {
         scrollable(
             column![
                 group("Theme", themes.into()),
+                group("Text size", self.zoom_picker()),
                 group(
                     "Notifications",
                     container(switches)
@@ -83,6 +84,19 @@ impl App {
                         .width(Fill)
                         .style(style::fill(style::c().panel, 10.0))
                         .into()
+                ),
+                group(
+                    "Startup",
+                    container(switch(
+                        "Open at login",
+                        "Open this window when you log in to your computer.",
+                        self.autostart,
+                        Message::Autostart(!self.autostart),
+                    ))
+                    .padding(8)
+                    .width(Fill)
+                    .style(style::fill(style::c().panel, 10.0))
+                    .into()
                 ),
                 group("Backups", self.backup_status()),
             ]
@@ -92,6 +106,29 @@ impl App {
         .style(style::scroll)
         .height(Fill)
         .width(Fill)
+        .into()
+    }
+
+    /// Scales the whole window, so text and the space around it grow together.
+    fn zoom_picker(&self) -> El<'_> {
+        let sizes = Row::with_children(crate::db::ZOOMS.map(|zoom| {
+            button(text(format!("{zoom}%")).size(14))
+                .padding([6, 14])
+                .style(style::choice(self.zoom == zoom))
+                .on_press(Message::Zoom(zoom))
+                .into()
+        }))
+        .spacing(2);
+        row![
+            container(sizes)
+                .padding(3)
+                .style(style::fill(style::c().panel, 8.0)),
+            text("Makes text and everything around it bigger or smaller.")
+                .size(13)
+                .color(style::c().muted),
+        ]
+        .spacing(16)
+        .align_y(Center)
         .into()
     }
 
@@ -196,7 +233,7 @@ fn group<'a>(title: &'a str, content: El<'a>) -> El<'a> {
 }
 
 /// The whole row can be clicked, not only the switch at its end.
-fn switch<'a>(title: &'a str, about: &'a str, on: bool, next: Notify) -> El<'a> {
+fn switch<'a>(title: &'a str, about: &'a str, on: bool, next: Message) -> El<'a> {
     let knob = container(dot(
         if on {
             style::c().on_today
@@ -229,6 +266,6 @@ fn switch<'a>(title: &'a str, about: &'a str, on: bool, next: Notify) -> El<'a> 
     .width(Fill)
     .padding([10, 14])
     .style(style::list_row)
-    .on_press(Message::Notify(next))
+    .on_press(next)
     .into()
 }

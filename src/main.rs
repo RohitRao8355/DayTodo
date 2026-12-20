@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod db;
 mod gitlab;
 mod link;
@@ -71,6 +72,7 @@ fn main() -> ExitCode {
     let result = iced::daemon(boot, app::App::update, view)
         .title(|_: &app::App, _| "Daytodo".to_owned())
         .theme(|app: &app::App, _| style::theme(app.look))
+        .scale_factor(|app: &app::App, _| f32::from(app.zoom) / 100.0)
         .subscription(app::App::subscription)
         .font(style::REGULAR_FILE)
         .font(style::BOLD_FILE)

@@ -124,6 +124,9 @@ PRAGMA user_version = 9;
 /// How many daily backups are kept.
 pub const BACKUPS: usize = 14;
 
+/// The text sizes Settings offers, in percent.
+pub const ZOOMS: [u16; 5] = [90, 100, 110, 125, 150];
+
 /// The backups folder next to this database.
 pub fn backup_dir(database: &Path) -> PathBuf {
     database.with_file_name("backups")
@@ -438,6 +441,16 @@ impl Db {
 
     pub fn save_look(&self, look: Look) -> Result<()> {
         set(&self.conn, "theme", look.name())
+    }
+
+    /// The text size in percent, one of `ZOOMS`; 100 until changed.
+    pub fn zoom(&self) -> Result<u16> {
+        let saved = setting(&self.conn, "zoom")?.and_then(|z| z.parse().ok());
+        Ok(saved.filter(|z| ZOOMS.contains(z)).unwrap_or(100))
+    }
+
+    pub fn save_zoom(&self, zoom: u16) -> Result<()> {
+        set(&self.conn, "zoom", &zoom.to_string())
     }
 
     /// Everything is on until switched off.

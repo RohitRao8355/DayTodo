@@ -90,8 +90,10 @@ backup over `daytodo.db`. Then log out and back in.
 - Notes from a 1:1 can use Markdown: Bold, Italic, Heading and List buttons, or Ctrl+B and Ctrl+I.
 - On Ubuntu, click a notification to open the item or merge request, or snooze a
   reminder for 10 minutes or an hour.
-- Settings has four themes and switches for notifications: all of them, deadlines
+- Settings has a text size (90% to 150%) that scales the whole window, four themes and switches for notifications: all of them, deadlines
   and events, or review requests. Switched off, the timer skips them too.
+  Its Open at login switch opens the window when you log in (an autostart entry on
+  Ubuntu, a launch agent on Mac, a Run value in the registry on Windows).
 - `install.sh` also puts an icon in the top bar (`daytodo-tray.service`), with what
   is due today, Open Daytodo and New task. Opening Daytodo again brings the open
   window to the front instead of starting a second one.

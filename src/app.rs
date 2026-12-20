@@ -380,6 +380,8 @@ pub enum Message {
     Look(Look),
     Notify(Notify),
     TestNotification,
+    Autostart(bool),
+    Zoom(u16),
     Tested(Result<(), String>),
 }
 
@@ -406,9 +408,13 @@ pub struct App {
     pub deleted: Option<Deleted>,
     pub error: Option<String>,
     pub look: Look,
+    /// Text and everything else, in percent of the normal size.
+    pub zoom: u16,
     pub notify: Notify,
     /// How the last test notification went.
     pub tested: Option<Result<(), String>>,
+    /// Whether the window opens at login, read when Settings opens.
+    pub autostart: bool,
     pub members: Vec<Member>,
     pub work: Vec<Work>,
     pub actions: Vec<Action>,
@@ -469,12 +475,14 @@ impl App {
             deleted: None,
             error: None,
             look: Look::default(),
+            zoom: 100,
             notify: Notify {
                 on: true,
                 deadlines: true,
                 reviews: true,
             },
             tested: None,
+            autostart: false,
             members: Vec::new(),
             work: Vec::new(),
             actions: Vec::new(),
@@ -500,9 +508,9 @@ impl App {
             requested: None,
         };
         app.reload();
-        let settings = (|| Ok((app.db.look()?, app.db.notify()?)))();
+        let settings = (|| Ok((app.db.look()?, app.db.notify()?, app.db.zoom()?)))();
         match settings {
-            Ok((look, notify)) => (app.look, app.notify) = (look, notify),
+            Ok((look, notify, zoom)) => (app.look, app.notify, app.zoom) = (look, notify, zoom),
             Err::<_, rusqlite::Error>(error) => {
                 app.error = Some(format!("Your settings could not be read: {error}"));
             }
@@ -744,6 +752,9 @@ impl App {
                 }
                 self.mode = mode;
                 self.tested = None;
+                if mode == Mode::Settings {
+                    self.autostart = crate::autostart::on();
+                }
                 if mode == Mode::Settings
                     && let Some(path) = &self.reminders
                 {
@@ -1190,6 +1201,18 @@ impl App {
                 let saved = self.db.save_look(look);
                 if self.stored(saved) {
                     self.look = look;
+                }
+            }
+            Message::Autostart(on) => {
+                if let Err(error) = crate::autostart::set(on) {
+                    self.error = Some(format!("Opening at login could not be changed: {error}"));
+                }
+                self.autostart = crate::autostart::on();
+            }
+            Message::Zoom(zoom) => {
+                let saved = self.db.save_zoom(zoom);
+                if self.stored(saved) {
+                    self.zoom = zoom;
                 }
             }
             Message::Notify(notify) => {

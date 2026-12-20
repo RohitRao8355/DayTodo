@@ -1317,6 +1317,17 @@ fn review_requests_missed_while_off_do_not_pile_up() {
 }
 
 #[test]
+fn text_size_is_saved() {
+    let mut app = App::new(Db::memory(), d("2026-12-21"));
+    assert_eq!(app.zoom, 100);
+    let _ = app.update(Message::Zoom(125));
+    assert_eq!((app.zoom, app.db.zoom().unwrap()), (125, 125));
+    // A size Settings no longer offers falls back to normal.
+    app.db.save_zoom(333).unwrap();
+    assert_eq!(app.db.zoom().unwrap(), 100);
+}
+
+#[test]
 fn asking_for_a_new_task_keeps_one_being_written() {
     let mut app = empty();
     let _ = app.update(Message::Asked(Request::Show));
