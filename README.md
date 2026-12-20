@@ -8,27 +8,34 @@ events. Everything is stored locally in SQLite.
 
 ## Install
 
-Get the file for your system from the
-[latest release](https://github.com/RohitRao8355/dayboard/releases/latest).
+| System | Download |
+|---|---|
+| Ubuntu 22.04 or newer (Intel/AMD) | [dayboard-ubuntu-amd64.deb](https://github.com/RohitRao8355/dayboard/releases/latest/download/dayboard-ubuntu-amd64.deb) |
+| macOS 11 or newer (Apple silicon and Intel) | [Dayboard-mac.dmg](https://github.com/RohitRao8355/dayboard/releases/latest/download/Dayboard-mac.dmg) |
+| Windows 10 or 11 (Intel/AMD) | [Dayboard-windows.exe](https://github.com/RohitRao8355/dayboard/releases/latest/download/Dayboard-windows.exe) |
 
-**Ubuntu 22.04 or newer:** download `dayboard-ubuntu-amd64.deb`, then run
+These links always give the newest version. The [release page](https://github.com/RohitRao8355/dayboard/releases/latest) says what it is
+and has checksums.
+
+**Ubuntu:** in the folder you downloaded it to, run
 
     sudo apt install ./dayboard-ubuntu-amd64.deb
 
-in the folder it is in. Open Dayboard from Activities. Log out and back in once to
+Then open Dayboard from Activities. Log out and back in once to
 start the top bar icon and the reminders that work while the window is closed.
 
-**Mac (macOS 11 or newer):** open `Dayboard-mac.dmg` and drag Dayboard to
+**Mac:** open `Dayboard-mac.dmg` and drag Dayboard to
 Applications. The app is not signed with an Apple developer certificate, so the
 first time macOS will refuse to open it. Go to System Settings > Privacy & Security,
 find the message about Dayboard, and click Open Anyway.
 
-**Windows 10 or 11:** download `Dayboard-windows.exe` and open it; there is nothing to
-install. It is not signed, so if Windows shows "Windows protected your PC", click
+**Windows:** open `Dayboard-windows.exe`; there is nothing to install. It is not signed, so if Windows shows "Windows protected your PC", click
 More info, then Run anyway. Notifications appear under the name Windows PowerShell.
 
 On Mac and Windows, notifications appear only while Dayboard is open, and there is no
 top bar icon.
+
+**To update,** download the new file and install it the same way. Your tasks are kept.
 
 Each person's tasks stay on their own computer; nothing is shared between users.
 
