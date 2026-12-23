@@ -3,8 +3,9 @@
 use crate::app::{App, Kind, Message, SEARCH_INPUT, SEARCH_LIST};
 use crate::model::Status;
 use crate::style;
+use crate::view::scrolls;
 use chrono::{Datelike, NaiveDate};
-use iced::widget::{button, column, container, opaque, row, scrollable, text, text_input};
+use iced::widget::{button, column, container, opaque, row, text, text_input};
 use iced::{Center, Color, Element, Fill};
 
 type El<'a> = Element<'a, Message>;
@@ -150,7 +151,7 @@ impl App {
                 .spacing(8)
                 .align_y(Center),
                 muted(summary),
-                container(scrollable(list).id(SEARCH_LIST).style(style::scroll)).max_height(420),
+                container(scrolls(list).id(SEARCH_LIST)).max_height(420),
             ]
             .spacing(12),
         )

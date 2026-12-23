@@ -126,6 +126,18 @@ ALTER TABLE members ADD COLUMN timesheet TEXT NOT NULL DEFAULT '';
 PRAGMA user_version = 10;
 ";
 
+const SCHEMA_LEAVE: &str = "
+CREATE TABLE leave (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    member INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    first TEXT NOT NULL,
+    last TEXT NOT NULL,
+    part INTEGER NOT NULL,
+    note TEXT NOT NULL
+);
+PRAGMA user_version = 11;
+";
+
 /// How many daily backups are kept.
 pub const BACKUPS: usize = 14;
 
@@ -209,6 +221,9 @@ impl Db {
         }
         if version < 10 {
             tx.execute_batch(SCHEMA_TIMESHEET)?;
+        }
+        if version < 11 {
+            tx.execute_batch(SCHEMA_LEAVE)?;
         }
         tx.commit()?;
         Ok(Self { conn })
@@ -698,6 +713,47 @@ impl Db {
             .map(drop)
     }
 
+    /// Earliest first.
+    pub fn leave(&self) -> Result<Vec<Leave>> {
+        self.conn
+            .prepare(
+                "SELECT id, member, first, last, part, note FROM leave ORDER BY first, part, id",
+            )?
+            .query_map([], |r| {
+                Ok(Leave {
+                    id: r.get(0)?,
+                    member: r.get(1)?,
+                    first: parsed(r, 2)?,
+                    last: parsed(r, 3)?,
+                    part: DayPart::from_code(r.get(4)?),
+                    note: r.get(5)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn save_leave(&self, l: &Leave) -> Result<i64> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO leave (id, member, first, last, part, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                (l.id != 0).then_some(l.id),
+                l.member,
+                l.first.to_string(),
+                l.last.to_string(),
+                l.part.code(),
+                l.note
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn delete_leave(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM leave WHERE id = ?1", [id])
+            .map(drop)
+    }
+
     /// Updates in place: replacing the row would delete the member's items.
     pub fn save_member(&self, m: &Member) -> Result<i64> {
         self.conn.query_row(
@@ -710,7 +766,7 @@ impl Db {
         )
     }
 
-    /// Also deletes the member's work, action items and notes.
+    /// Also deletes the member's work, action items, notes and leave.
     pub fn delete_member(&self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM members WHERE id = ?1", [id])

@@ -88,6 +88,10 @@ backup over `daytodo.db`. Then log out and back in.
   their email or username in Jira, or else by their exact full name.
 - Edit a developer to add a link to their timesheet. Timesheet at the top of their page
   then opens it in your browser.
+- Add leave on a developer's page: a day, a range of days, or a morning or afternoon,
+  with an optional note. The Team page lists who is away today and in the next 14 days,
+  and work due while its developer is away is marked. Team leave lists everyone's
+  leave, past and planned, to read or copy. Leave stays on this computer.
 - Click a section's heading on a developer's page to fold it. It stays folded for every
   developer until you click it again.
 - Give a task, work or 1:1 item a time to be reminded before it, from 5 minutes to
@@ -98,7 +102,7 @@ backup over `daytodo.db`. Then log out and back in.
   what is blocked, late or in progress. 1:1 agenda on a developer's page lists what
   to follow up, their work, merge requests and what was done since the last 1:1.
   Both can be changed and copied.
-- Notes from a 1:1 can use Markdown: Bold, Italic, Heading and List buttons, or Ctrl+B and Ctrl+I.
+- Notes from a 1:1 and notes on a task can use Markdown: Bold, Italic, Heading and List buttons, or Ctrl+B and Ctrl+I.
 - On Ubuntu, click a notification to open the item or merge request, or snooze a
   reminder for 10 minutes or an hour.
 - Settings has a text size (90% to 150%) that scales the whole window, four themes and switches for notifications: all of them, deadlines
@@ -112,7 +116,7 @@ backup over `daytodo.db`. Then log out and back in.
 - Unfinished tasks from earlier days are listed under Overdue on today.
 
 Keys: `N` new task, `E` new event, `M` month, `W` week, `D` day, `P` team, `S` settings, `T` today,
-`/` search (then `↑` `↓` and `Enter`), `←` `→` previous and next, `Esc` close or cancel a drag.
+`/` search (then `↑` `↓` and `Enter`), `←` `→` previous and next, `Esc` close a dialog or Settings, or cancel a drag.
 
 ## Building it yourself
 

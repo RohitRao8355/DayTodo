@@ -373,6 +373,88 @@ pub struct Note {
     pub text: String,
 }
 
+/// How much of a day someone is away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DayPart {
+    #[default]
+    Full,
+    Morning,
+    Afternoon,
+}
+
+impl DayPart {
+    pub const ALL: [DayPart; 3] = [DayPart::Full, DayPart::Morning, DayPart::Afternoon];
+
+    pub fn code(self) -> i64 {
+        self as i64
+    }
+
+    pub fn from_code(code: i64) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|p| p.code() == code)
+            .unwrap_or_default()
+    }
+
+    /// As in "Away that morning".
+    pub fn noun(self) -> &'static str {
+        match self {
+            DayPart::Full => "day",
+            DayPart::Morning => "morning",
+            DayPart::Afternoon => "afternoon",
+        }
+    }
+}
+
+/// Days a developer is away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leave {
+    /// 0 until saved.
+    pub id: i64,
+    pub member: i64,
+    pub first: NaiveDate,
+    /// The last day away, the same as `first` for a single day.
+    pub last: NaiveDate,
+    /// Always `Full` for more than one day.
+    pub part: DayPart,
+    pub note: String,
+}
+
+impl Leave {
+    pub fn covers(&self, day: NaiveDate) -> bool {
+        (self.first..=self.last).contains(&day)
+    }
+
+    /// The days in words.
+    pub fn days(&self, today: NaiveDate) -> String {
+        let first = day_text(self.first, today);
+        match self.part {
+            _ if self.last != self.first => format!("{first} to {}", day_text(self.last, today)),
+            DayPart::Full => first,
+            part => format!("{first}, {}", part.noun()),
+        }
+    }
+
+    /// Whether they are away now or will be, in words.
+    pub fn away_text(&self, today: NaiveDate) -> String {
+        match self.part {
+            _ if !self.covers(today) => format!("Away {}", self.days(today)),
+            _ if self.last > today => format!("Away until {}", day_text(self.last, today)),
+            DayPart::Full => "Away today".into(),
+            part => format!("Away this {}", part.noun()),
+        }
+    }
+}
+
+/// A date with its year only when that is not this one.
+pub fn day_text(day: NaiveDate, today: NaiveDate) -> String {
+    if day.year() == today.year() {
+        day.format("%a %-d %b").to_string()
+    } else {
+        day.format("%a %-d %b %Y").to_string()
+    }
+}
+
 /// A due date in words, relative to today when it is close or missed.
 pub fn due_text(due: NaiveDate, today: NaiveDate) -> String {
     match (due - today).num_days() {

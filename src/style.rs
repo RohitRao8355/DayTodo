@@ -593,7 +593,7 @@ pub fn scroll(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
         rail.background = None;
         rail.border = Border::default();
         rail.scroller.background = color.into();
-        rail.scroller.border = border::rounded(3);
+        rail.scroller.border = border::rounded(2);
     }
     style
 }

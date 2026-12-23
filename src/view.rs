@@ -8,8 +8,8 @@ use chrono::{Datelike, Days, NaiveDate, Timelike};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{
-    Column, Row, button, column, container, hover, mouse_area, opaque, pick_list, pin, responsive,
-    rich_text, row, scrollable, space, span, stack, text, text_editor, text_input,
+    Column, Row, button, column, container, hover, markdown, mouse_area, opaque, pick_list, pin,
+    responsive, rich_text, row, scrollable, space, span, stack, text, text_editor, text_input,
 };
 use iced::{Center, Color, Element, Fill, Font, Padding, Shrink, mouse};
 use std::fmt;
@@ -151,9 +151,7 @@ impl App {
         container(
             column![
                 top,
-                scrollable(column![projects, add].spacing(8))
-                    .style(style::scroll)
-                    .height(Fill),
+                scrolls(column![projects, add].spacing(8)).height(Fill),
                 footer,
             ]
             .spacing(20),
@@ -265,6 +263,7 @@ impl App {
             .style(style::fill(style::c().panel, 8.0)),
         ]
         .push(steps)
+        .push((self.mode == Mode::Settings).then(|| arrow("×", Message::Escape)))
         .spacing(16)
         .align_y(Center)
         .into()
@@ -460,9 +459,7 @@ impl App {
         let targeted = self.is_drop_target(day);
         let column = container(column![
             heading,
-            scrollable(container(items).padding(6))
-                .style(style::scroll)
-                .height(Fill)
+            scrolls(container(items).padding(6)).height(Fill)
         ])
         .width(Fill)
         .height(Fill)
@@ -515,7 +512,7 @@ impl App {
         let day = self.focus;
         let targeted = self.is_drop_target(day);
         let tasks = container(
-            scrollable(
+            scrolls(
                 container(
                     column![self.task_list(day)]
                         .push(self.my_actions(day))
@@ -523,7 +520,6 @@ impl App {
                 )
                 .padding(12),
             )
-            .style(style::scroll)
             .height(Fill),
         )
         .width(Fill)
@@ -542,12 +538,7 @@ impl App {
                     .padding(Padding::from([0, 12]).top(12)),
             );
         }
-        schedule = schedule.push(
-            scrollable(self.timeline(day))
-                .id(SCHEDULE)
-                .style(style::scroll)
-                .height(Fill),
-        );
+        schedule = schedule.push(scrolls(self.timeline(day)).id(SCHEDULE).height(Fill));
         let schedule = container(schedule)
             .width(Fill)
             .height(Fill)
@@ -739,11 +730,22 @@ impl App {
                     .color(style::c().muted),
             );
         }
-        if let Some(line) = task.notes.lines().find(|l| !l.trim().is_empty()) {
+        if let Some(items) = self.task_text.get(&task.id) {
+            let mut look = markdown::Style::from(&style::theme(self.look));
+            look.font = style::FONT;
+            look.link_color = style::c().event;
+            let size = 12.into();
+            // A heading is no bigger than the rest: this is only a glimpse.
+            let settings = markdown::Settings {
+                h1_size: size,
+                h2_size: size,
+                h3_size: size,
+                ..markdown::Settings::with_text_size(size, look)
+            };
             details = details.push(
-                text(shorten(line.trim(), 60))
-                    .size(12)
-                    .color(style::c().muted),
+                container(markdown::view(items, settings).map(Message::OpenLink))
+                    .max_height(34)
+                    .clip(true),
             );
         }
         if in_overdue {
@@ -878,6 +880,8 @@ impl App {
             (Kind::Action, _) => "Edit 1:1 action item",
             (Kind::Note, 0) => "New 1:1 note",
             (Kind::Note, _) => "Edit 1:1 note",
+            (Kind::Leave, 0) => "New leave",
+            (Kind::Leave, _) => "Edit leave",
             (Kind::Member, 0) => "Add developer",
             (Kind::Member, _) => "Edit developer",
             (Kind::Gitlab, 0) => "Connect GitLab",
@@ -896,6 +900,7 @@ impl App {
             Kind::Event => "What is happening?",
             Kind::Work => "What are they working on?",
             Kind::Note => "What did you talk about?",
+            Kind::Leave => "Note, optional",
             Kind::Member => "Name",
             Kind::Gitlab => "https://gitlab.example.com",
             Kind::Jira => "https://jira.example.com",
@@ -903,27 +908,11 @@ impl App {
         let title: El<'_> = if editor.kind == Kind::Note {
             column![
                 format_bar(),
-                text_editor(&editor.note)
+                rich_editor(&editor.note, hint)
                     .id(TITLE_INPUT)
-                    .placeholder(hint)
-                    .on_action(Message::NoteText)
-                    .key_binding(|press| {
-                        use iced::keyboard::Key;
-                        use text_editor::Binding;
-                        let format = match press.key.as_ref() {
-                            Key::Character("b") => Format::Bold,
-                            Key::Character("i") => Format::Italic,
-                            _ => return Binding::from_key_press(press),
-                        };
-                        if press.modifiers.command() {
-                            return Some(Binding::Custom(Message::Format(format)));
-                        }
-                        Binding::from_key_press(press)
-                    })
                     .size(15)
                     .padding([10, 12])
-                    .height(300)
-                    .style(style::editor),
+                    .height(300),
             ]
             .spacing(8)
             .into()
@@ -1056,6 +1045,45 @@ impl App {
                 ));
             }
             Kind::Note => {}
+            Kind::Leave => {
+                let end = |label, day, last| {
+                    let day = day_text(day, self.today);
+                    field(
+                        label,
+                        button(text(day).size(13))
+                            .padding([6, 12])
+                            .style(style::choice(editor.picks_last == last))
+                            .on_press(Message::PickLast(last)),
+                    )
+                };
+                fields = fields
+                    .push(
+                        row![
+                            end("First day", editor.date, false),
+                            end("Last day", editor.last, true),
+                        ]
+                        .spacing(18),
+                    )
+                    .push(note("Choose one of these, then pick its date."));
+                if editor.last == editor.date {
+                    fields = fields.push(field(
+                        "How much of the day",
+                        Row::with_children(DayPart::ALL.map(|part| {
+                            let label = match part {
+                                DayPart::Full => "Full day",
+                                DayPart::Morning => "Morning",
+                                DayPart::Afternoon => "Afternoon",
+                            };
+                            button(text(label).size(13))
+                                .padding([6, 12])
+                                .style(style::choice(editor.part == part))
+                                .on_press(Message::Part(part))
+                                .into()
+                        }))
+                        .spacing(2),
+                    ));
+                }
+            }
             Kind::Member => {
                 fields = fields
                     .push(field(
@@ -1136,13 +1164,14 @@ impl App {
         if editor.kind == Kind::Task {
             fields = fields.push(field("Subtasks", steps(editor))).push(field(
                 "Notes",
-                text_editor(&editor.note)
-                    .placeholder("Anything worth remembering")
-                    .on_action(Message::NoteText)
-                    .size(14)
-                    .padding([8, 12])
-                    .height(90)
-                    .style(style::editor),
+                column![
+                    format_bar(),
+                    rich_editor(&editor.note, "Anything worth remembering")
+                        .size(14)
+                        .padding([8, 12])
+                        .height(120),
+                ]
+                .spacing(6),
             ));
         }
         let first = editor.first_date();
@@ -1169,6 +1198,7 @@ impl App {
                 Kind::Work => "Delete work",
                 Kind::Action => "Delete item",
                 Kind::Note => "Delete note",
+                Kind::Leave => "Delete leave",
                 Kind::Member => "",
                 Kind::Gitlab | Kind::Jira => "Disconnect",
             };
@@ -1185,6 +1215,7 @@ impl App {
             (Kind::Work, 0) => "Add work",
             (Kind::Action, 0) => "Add action item",
             (Kind::Note, 0) => "Save note",
+            (Kind::Leave, 0) => "Save leave",
             (Kind::Member, 0) => "Add to team",
             (Kind::Gitlab | Kind::Jira, 0) => "Connect",
             _ => "Save changes",
@@ -1211,12 +1242,10 @@ impl App {
 
         // A task has the most to fill in, more than a small window is high.
         let fields: El<'_> = if editor.kind == Kind::Task {
-            container(
-                scrollable(container(fields).padding(Padding::ZERO.right(14))).style(style::scroll),
-            )
-            .width(Fill)
-            .max_height(470)
-            .into()
+            container(scrolls(container(fields).padding(Padding::ZERO.right(14))))
+                .width(Fill)
+                .max_height(470)
+                .into()
         } else {
             fields.into()
         };
@@ -1262,7 +1291,11 @@ impl App {
                     .width(34)
                     .padding([6, 0])
                     .style(style::picker_day(
-                        day == editor.date,
+                        if editor.kind == Kind::Leave {
+                            (editor.date..=editor.last).contains(&day)
+                        } else {
+                            day == editor.date
+                        },
                         day == self.today,
                         day.month() != editor.month.month(),
                     ))
@@ -1279,10 +1312,17 @@ impl App {
         let chosen = editor.date.format("%A, %-d %B %Y");
         let chosen = match editor.kind {
             Kind::Work | Kind::Action => format!("Due {chosen}"),
+            Kind::Leave if editor.last != editor.date => {
+                let days = (editor.last - editor.date).num_days() + 1;
+                format!("{days} days, weekends included")
+            }
             _ => chosen.to_string(),
         };
+        let away = (editor.kind == Kind::Work)
+            .then(|| self.away_label(editor.member, editor.date))
+            .flatten();
         column![
-            text(chosen).size(14),
+            column![text(chosen).size(14)].push(away).spacing(4),
             row![
                 text(editor.month.format("%B %Y").to_string())
                     .size(13)
@@ -1299,19 +1339,21 @@ impl App {
                 quick("Next week", week_start(self.today) + Days::new(7)),
             ],
         ]
-        .push((!matches!(editor.kind, Kind::Event | Kind::Note)).then(|| {
-            row![
-                text("Time").size(13).color(style::c().muted),
-                text_input("Optional, like 17:30", &editor.start)
-                    .on_input(Message::Start)
-                    .on_submit(Message::Save)
-                    .size(14)
-                    .padding([7, 10])
-                    .style(style::input),
-            ]
-            .spacing(12)
-            .align_y(Center)
-        }))
+        .push(
+            (!matches!(editor.kind, Kind::Event | Kind::Note | Kind::Leave)).then(|| {
+                row![
+                    text("Time").size(13).color(style::c().muted),
+                    text_input("Optional, like 17:30", &editor.start)
+                        .on_input(Message::Start)
+                        .on_submit(Message::Save)
+                        .size(14)
+                        .padding([7, 10])
+                        .style(style::input),
+                ]
+                .spacing(12)
+                .align_y(Center)
+            }),
+        )
         .spacing(8)
         .width(238)
         .into()
@@ -1319,6 +1361,14 @@ impl App {
 }
 
 // ---- Small shared pieces ----
+
+/// Scrolls down, with a thin bar in a wider strip that is easy to grab.
+pub fn scrolls<'a>(content: impl Into<El<'a>>) -> scrollable::Scrollable<'a, Message> {
+    let bar = scrollable::Scrollbar::new().width(8).scroller_width(4);
+    scrollable(content)
+        .direction(scrollable::Direction::Vertical(bar))
+        .style(style::scroll)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct ProjectChoice(Option<i64>, String);
@@ -1369,6 +1419,30 @@ fn steps(editor: &Editor) -> El<'_> {
             .style(style::input),
     )
     .into()
+}
+
+/// Where Markdown is typed, with Ctrl+B and Ctrl+I.
+fn rich_editor<'a>(
+    content: &'a text_editor::Content,
+    hint: &'a str,
+) -> text_editor::TextEditor<'a, iced::advanced::text::highlighter::PlainText, Message> {
+    text_editor(content)
+        .placeholder(hint)
+        .on_action(Message::NoteText)
+        .key_binding(|press| {
+            use iced::keyboard::Key;
+            use text_editor::Binding;
+            let format = match press.key.as_ref() {
+                Key::Character("b") => Format::Bold,
+                Key::Character("i") => Format::Italic,
+                _ => return Binding::from_key_press(press),
+            };
+            if press.modifiers.command() {
+                return Some(Binding::Custom(Message::Format(format)));
+            }
+            Binding::from_key_press(press)
+        })
+        .style(style::editor)
 }
 
 /// Buttons that add Markdown to a note.

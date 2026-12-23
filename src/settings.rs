@@ -3,8 +3,8 @@
 use crate::app::{App, Message};
 use crate::model::Notify;
 use crate::style::{self, Look};
-use crate::view::dot;
-use iced::widget::{Row, button, column, container, row, scrollable, space, text};
+use crate::view::{dot, scrolls};
+use iced::widget::{Row, button, column, container, row, space, text};
 use iced::{Center, Element, Fill};
 
 /// Only Linux has the timer that checks while the window is closed.
@@ -73,7 +73,7 @@ impl App {
             switches = switches.push(container(test).padding([10, 14]));
         }
 
-        scrollable(
+        scrolls(
             column![
                 group("Theme", themes.into()),
                 group("Text size", self.zoom_picker()),
@@ -103,7 +103,6 @@ impl App {
             .spacing(32)
             .max_width(900),
         )
-        .style(style::scroll)
         .height(Fill)
         .width(Fill)
         .into()

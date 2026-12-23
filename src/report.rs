@@ -140,6 +140,34 @@ impl App {
         out
     }
 
+    /// Everyone's leave: who is away today, what is coming up, and what is over.
+    pub fn leave_list(&self) -> String {
+        let today = self.today;
+        let lines = |list: Vec<&Leave>| {
+            list.into_iter()
+                .filter_map(|l| {
+                    let m = self.members.iter().find(|m| m.id == l.member)?;
+                    let mut line = format!("{}: {}", m.name, l.days(today));
+                    if !l.note.is_empty() {
+                        let _ = write!(line, " ({})", l.note);
+                    }
+                    Some(line)
+                })
+                .collect()
+        };
+        let (past, ahead): (Vec<_>, Vec<_>) = self.leave.iter().partition(|l| l.last < today);
+        let (now, next): (Vec<_>, Vec<_>) = ahead.into_iter().partition(|l| l.covers(today));
+        let mut out = format!("Team leave on {}\n", short(today));
+        if now.is_empty() {
+            out.push_str("\nNobody is away today.\n");
+        }
+        part(&mut out, "Away today", lines(now));
+        part(&mut out, "Coming up", lines(next));
+        // Most recent first.
+        part(&mut out, "Past", lines(past.into_iter().rev().collect()));
+        out
+    }
+
     pub fn sheet_box<'a>(&'a self, sheet: &'a Sheet) -> El<'a> {
         let copy = if sheet.copied { "Copied" } else { "Copy" };
         let panel = container(

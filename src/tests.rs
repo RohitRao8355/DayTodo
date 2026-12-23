@@ -386,6 +386,97 @@ fn action_items_record_who_and_can_be_undone() {
 }
 
 #[test]
+fn leave_shows_who_is_away_and_marks_work_due_then() {
+    let (mut app, id) = with_member("Maya");
+    let sees = |app: &mut App, label: &str| {
+        let mut found = false;
+        ui(app, |ui| found = ui.find(label).is_ok());
+        found
+    };
+    assert!(sees(&mut app, "Nobody away in the next 14 days"));
+
+    // Today is Sunday 20 December. The first day moves the single day along.
+    click(&mut app, "Add leave");
+    let _ = app.update(Message::Date(d("2026-12-28")));
+    let _ = app.update(Message::Part(DayPart::Morning));
+    let _ = app.update(Message::PickLast(true));
+    let _ = app.update(Message::Date(d("2027-01-02")));
+    click(&mut app, "Save leave");
+    let trip = app.leave[0].clone();
+    assert_eq!(
+        (trip.member, trip.first, trip.last, trip.part),
+        (id, d("2026-12-28"), d("2027-01-02"), DayPart::Full),
+        "half days are for single days"
+    );
+    let away = "Away Mon 28 Dec to Sat 2 Jan 2027";
+    assert!(sees(&mut app, away), "on the card");
+    assert!(sees(&mut app, &format!("Maya: {away}")), "in the list");
+
+    // Both halves of a day make a full one.
+    for (part, expected) in [
+        (DayPart::Morning, DayPart::Morning),
+        (DayPart::Afternoon, DayPart::Full),
+    ] {
+        let _ = app.update(Message::NewFor(Kind::Leave, id));
+        let _ = app.update(Message::Part(part));
+        let _ = app.update(Message::Save);
+        assert_eq!(app.away(id, app.today), Some(expected));
+    }
+    assert!(sees(&mut app, "Maya: Away this morning"));
+    assert_eq!(app.away(id, d("2026-12-27")), None);
+    assert_eq!(app.away(id, d("2027-01-02")), Some(DayPart::Full));
+    assert_eq!(app.away(id, d("2027-01-03")), None);
+
+    add_member(&mut app, "Asha");
+    let asha = app.member.unwrap();
+    for (first, note) in [("2026-12-01", ""), ("2026-12-10", "Dentist")] {
+        let _ = app.update(Message::NewFor(Kind::Leave, asha));
+        let _ = app.update(Message::Date(d(first)));
+        let _ = app.update(Message::Title(note.into()));
+        let _ = app.update(Message::Save);
+    }
+    click(&mut app, "Team leave");
+    assert_eq!(
+        app.sheet.take().unwrap().text.text().trim_end(),
+        "Team leave on Sun 20 Dec\n\
+         \nAway today\n- Maya: Sun 20 Dec, morning\n- Maya: Sun 20 Dec, afternoon\n\
+         \nComing up\n- Maya: Mon 28 Dec to Sat 2 Jan 2027\n\
+         \nPast\n- Asha: Thu 10 Dec (Dentist)\n- Asha: Tue 1 Dec"
+    );
+    let _ = app.update(Message::DeleteMember(asha));
+
+    // Work is still saved, with a warning in the dialog and on the card.
+    let _ = app.update(Message::NewFor(Kind::Work, id));
+    let _ = app.update(Message::Title("Login page".into()));
+    assert!(!sees(&mut app, "Away that day"));
+    let _ = app.update(Message::Date(d("2026-12-30")));
+    assert!(sees(&mut app, "Away that day"));
+    let _ = app.update(Message::Save);
+    assert_eq!(app.work[0].due, d("2026-12-30"));
+    assert!(sees(&mut app, "Away that day"));
+    let _ = app.update(Message::SetStatus(app.work[0].id, Status::Done));
+    let _ = app.update(Message::ShowDone(true));
+    assert!(!sees(&mut app, "Away that day"), "done work is not at risk");
+
+    // A last day before the first moves both.
+    let _ = app.update(Message::EditLeave(trip.id));
+    let _ = app.update(Message::PickLast(true));
+    let _ = app.update(Message::Date(d("2026-12-24")));
+    let editor = app.editor.as_ref().unwrap();
+    assert_eq!(
+        (editor.date, editor.last),
+        (d("2026-12-24"), d("2026-12-24"))
+    );
+    click(&mut app, "Delete leave");
+    assert_eq!(app.leave.len(), 2);
+    click(&mut app, "Undo");
+    assert!(app.leave.contains(&trip));
+
+    let _ = app.update(Message::DeleteMember(id));
+    assert!(app.leave.is_empty());
+}
+
+#[test]
 fn notes_are_kept_per_developer_newest_first() {
     let (mut app, id) = with_member("Maya");
     click(&mut app, "Add note");
@@ -876,16 +967,20 @@ fn tasks_have_notes_and_subtasks() {
     let _ = app.update(Message::RemoveStep(1));
     let paste = text_editor::Edit::Paste(std::sync::Arc::new("Ask Ops first".into()));
     let _ = app.update(Message::NoteText(text_editor::Action::Edit(paste)));
+    let _ = app.update(Message::NoteText(text_editor::Action::SelectAll));
+    let _ = app.update(Message::Format(Format::Bold));
     let _ = app.update(Message::Save);
     let task = find(&app, "Release");
+    assert_eq!(task.notes, "**Ask Ops first**");
     let steps: Vec<_> = task.steps.iter().map(|s| (&*s.title, s.done)).collect();
     // The last one was typed but never added.
     assert_eq!(steps, [("Changelog", true), ("Announce", false)]);
     app.mode = Mode::Day;
     ui(&mut app, |ui| {
         assert!(ui.find("1 of 2 subtasks").is_ok());
-        assert!(ui.find("Ask Ops first").is_ok());
     });
+    // Drawn as Markdown, which tests cannot search.
+    assert_eq!(app.task_text[&task.id].len(), 1);
 
     // Opening and saving changes nothing, and undo brings everything back.
     click(&mut app, "Release");
@@ -1328,6 +1423,27 @@ fn review_requests_are_announced_once_until_asked_again() {
 }
 
 #[test]
+fn closing_settings_goes_back_to_where_you_were() {
+    let mut app = empty();
+    let _ = app.update(Message::OpenDay(d("2026-12-25")));
+    for close in ["×", "Esc"] {
+        click(&mut app, "Settings");
+        // Choosing it again must not make it its own way back.
+        let _ = app.update(Message::Show(Mode::Settings));
+        if close == "×" {
+            click(&mut app, close);
+        } else {
+            // A dialog on top closes first.
+            let _ = app.update(Message::New(Kind::Task, app.today));
+            let _ = app.update(Message::Escape);
+            assert_eq!(app.mode, Mode::Settings);
+            let _ = app.update(Message::Escape);
+        }
+        assert_eq!((app.mode, app.focus), (Mode::Day, d("2026-12-25")));
+    }
+}
+
+#[test]
 fn settings_are_remembered() {
     let mut app = empty();
     click(&mut app, "Settings");
@@ -1591,7 +1707,12 @@ fn shots() {
     drag(&mut app, "Renew passport", Point::new(760.0, 520.0));
     shot(&app, "drag");
     let _ = app.update(Message::Escape);
-    let id = find(&app, "Renew passport").id;
+    let mut passport = find(&app, "Renew passport");
+    passport.notes = "Bring **two photos** and the *old passport*\n- Form\n- Fee".into();
+    app.db.save_task(&passport).unwrap();
+    app.reload();
+    shot(&app, "week-notes");
+    let id = passport.id;
     let _ = app.update(Message::Press(id));
     let _ = app.update(Message::Released);
     shot(&app, "task");
@@ -1727,6 +1848,22 @@ fn shots() {
             })
             .unwrap();
     }
+    for (member, first, last, part, note) in [
+        (1, "2026-12-28", "2027-01-02", DayPart::Full, "Family trip"),
+        (1, "2026-12-03", "2026-12-03", DayPart::Afternoon, ""),
+        (2, "2026-12-18", "2026-12-18", DayPart::Morning, "Dentist"),
+    ] {
+        app.db
+            .save_leave(&Leave {
+                id: 0,
+                member,
+                first: d(first),
+                last: d(last),
+                part,
+                note: note.into(),
+            })
+            .unwrap();
+    }
     app.member = Some(1);
     app.reload();
     let (url, _) = crate::gitlab::tests::server(crate::gitlab::tests::sample);
@@ -1818,6 +1955,14 @@ fn shots() {
     shot(&app, "work");
     let _ = app.update(Message::EditNote(app.notes[0].id));
     shot(&app, "note");
+    let _ = app.update(Message::EditLeave(1));
+    shot(&app, "leave");
+    app.editor = None;
+    app.member = Some(1);
+    shot_at(&app, "team-leave", Size::new(SIZE.width, 1700.0));
+    let _ = app.update(Message::TeamLeave);
+    shot(&app, "leave-list");
+    app.sheet = None;
 
     // Frames for a short video of the newest features.
     if std::env::var_os("DAYTODO_TOUR").is_none() {

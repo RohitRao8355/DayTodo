@@ -39,6 +39,8 @@ pub enum Kind {
     Work,
     Action,
     Note,
+    /// Days away: from `date` to `last`, with the note in `title`.
+    Leave,
     Member,
     /// The connection settings: address in `title`, token in `contact`.
     Gitlab,
@@ -126,6 +128,12 @@ pub struct Editor {
     pub new_step: String,
     /// Leave any date and time in the title where they are.
     pub literal: bool,
+    /// The last day of leave.
+    pub last: NaiveDate,
+    /// Whether the date picker sets that, rather than the first day.
+    pub picks_last: bool,
+    /// Only used for a single day.
+    pub part: DayPart,
 }
 
 impl Editor {
@@ -154,6 +162,9 @@ impl Editor {
             steps: Vec::new(),
             new_step: String::new(),
             literal: false,
+            last: date,
+            picks_last: false,
+            part: DayPart::Full,
         }
     }
 
@@ -185,6 +196,21 @@ impl Editor {
         }
         self.date = date;
         self.month = date;
+    }
+
+    /// Sets the first or last day of leave and keeps them in order.
+    fn set_leave_day(&mut self, day: NaiveDate) {
+        if self.picks_last {
+            self.last = day;
+            self.date = self.date.min(day);
+        } else {
+            // A single day stays one when it moves.
+            if self.last == self.date || self.last < day {
+                self.last = day;
+            }
+            self.date = day;
+        }
+        self.month = day;
     }
 
     fn add_step(&mut self) {
@@ -291,6 +317,7 @@ pub enum Deleted {
     Work(Work),
     Action(Action),
     Note(Note),
+    Leave(Leave),
 }
 
 impl Deleted {
@@ -301,6 +328,8 @@ impl Deleted {
             Deleted::Work(work) => &work.title,
             Deleted::Action(action) => &action.title,
             Deleted::Note(note) => note.text.lines().next().unwrap_or_default(),
+            Deleted::Leave(leave) if leave.note.is_empty() => "Leave",
+            Deleted::Leave(leave) => &leave.note,
         }
     }
 }
@@ -360,6 +389,7 @@ pub enum Message {
     Agenda(i64),
     Format(Format),
     Report,
+    TeamLeave,
     SheetAction(text_editor::Action),
     CopySheet,
     CloseSheet,
@@ -390,11 +420,15 @@ pub enum Message {
     OpenLink(String),
     AskDeleteMember,
     DeleteMember(i64),
-    /// Work, an action item or a note for this member.
+    /// Work, an action item, a note or leave for this member.
     NewFor(Kind, i64),
     EditWork(i64),
     EditAction(i64),
     EditNote(i64),
+    EditLeave(i64),
+    /// Whether the date picker sets the last day of leave.
+    PickLast(bool),
+    Part(DayPart),
     NoteText(text_editor::Action),
     ShowNotes(bool),
     SetStatus(i64, Status),
@@ -421,6 +455,8 @@ pub struct App {
     pub today: NaiveDate,
     pub now: NaiveTime,
     pub mode: Mode,
+    /// The view that closing Settings goes back to.
+    before: Mode,
     /// The visible month, week or day is the one containing this day.
     pub focus: NaiveDate,
     pub projects: Vec<Project>,
@@ -451,8 +487,12 @@ pub struct App {
     pub actions: Vec<Action>,
     /// Newest first.
     pub notes: Vec<Note>,
+    /// Earliest first.
+    pub leave: Vec<Leave>,
     /// Each note's text, read as Markdown.
     pub note_text: std::collections::HashMap<i64, Vec<iced::widget::markdown::Item>>,
+    /// The first line of each task's notes, read as Markdown.
+    pub task_text: std::collections::HashMap<i64, Vec<iced::widget::markdown::Item>>,
     /// The developer whose page is open.
     pub member: Option<i64>,
     pub confirm_member: bool,
@@ -507,6 +547,7 @@ impl App {
             today,
             now: chrono::Local::now().time(),
             mode: Mode::Month,
+            before: Mode::Month,
             focus: today,
             projects: Vec::new(),
             tasks: Vec::new(),
@@ -534,7 +575,9 @@ impl App {
             work: Vec::new(),
             actions: Vec::new(),
             notes: Vec::new(),
+            leave: Vec::new(),
             note_text: Default::default(),
+            task_text: Default::default(),
             member: None,
             confirm_member: false,
             show_done: false,
@@ -842,9 +885,10 @@ impl App {
                 self.db.work()?,
                 self.db.actions()?,
                 self.db.notes()?,
+                self.db.leave()?,
             ))
         })();
-        if let Some((members, work, actions, notes)) = self.check(team) {
+        if let Some((members, work, actions, notes, leave)) = self.check(team) {
             self.members = members;
             self.work = work;
             self.actions = actions;
@@ -853,6 +897,7 @@ impl App {
                 .map(|n| (n.id, iced::widget::markdown::parse(&n.text).collect()))
                 .collect();
             self.notes = notes;
+            self.leave = leave;
             if !self.members.iter().any(|m| Some(m.id) == self.member) {
                 self.member = self.members.first().map(|m| m.id);
             }
@@ -860,6 +905,14 @@ impl App {
         let loaded = (|| Ok((self.db.projects()?, self.db.tasks()?, self.db.events()?)))();
         if let Some((projects, tasks, events)) = self.check(loaded) {
             self.projects = projects;
+            self.task_text = tasks
+                .iter()
+                .filter_map(|t| {
+                    let line = t.notes.lines().find(|l| !l.trim().is_empty())?;
+                    let items = iced::widget::markdown::parse(line.trim()).collect();
+                    Some((t.id, items))
+                })
+                .collect();
             self.tasks = tasks;
             self.events = events;
         }
@@ -889,6 +942,9 @@ impl App {
             Message::Show(mode) => {
                 if mode == Mode::Day && self.mode != Mode::Day {
                     self.focus = self.default_day();
+                }
+                if self.mode != Mode::Settings {
+                    self.before = self.mode;
                 }
                 self.mode = mode;
                 self.tested = None;
@@ -999,6 +1055,9 @@ impl App {
             Message::Date(date) => {
                 let today = self.today;
                 self.edit(|e| {
+                    if e.kind == Kind::Leave {
+                        return e.set_leave_day(date);
+                    }
                     e.settle(today);
                     e.set_date(date);
                 });
@@ -1063,6 +1122,7 @@ impl App {
                     Some(Deleted::Work(work)) => self.db.save_work(&work),
                     Some(Deleted::Action(action)) => self.db.save_action(&action),
                     Some(Deleted::Note(note)) => self.db.save_note(&note),
+                    Some(Deleted::Leave(leave)) => self.db.save_leave(&leave),
                     None => return Command::none(),
                 };
                 self.stored(result);
@@ -1122,6 +1182,9 @@ impl App {
             Message::Report => {
                 self.sheet = Some(Sheet::new("Weekly team report".into(), &self.report()));
             }
+            Message::TeamLeave => {
+                self.sheet = Some(Sheet::new("Team leave".into(), &self.leave_list()));
+            }
             Message::SheetAction(action) => {
                 if let Some(sheet) = &mut self.sheet {
                     sheet.copied &= !action.is_edit();
@@ -1143,6 +1206,10 @@ impl App {
                     && self.sheet.take().is_none()
                 {
                     self.confirm_project = None;
+                    if self.mode == Mode::Settings {
+                        self.mode = self.before;
+                        return self.scroll_schedule();
+                    }
                 }
             }
             Message::Key(key, modifiers) => return self.key(key, modifiers),
@@ -1285,8 +1352,12 @@ impl App {
                 self.stored(result);
             }
             Message::NewFor(kind, member) => {
-                // Notes are about today; the rest is due in a week.
-                let days = if kind == Kind::Note { 0 } else { 7 };
+                // Notes and leave start at today; the rest is due in a week.
+                let days = if matches!(kind, Kind::Note | Kind::Leave) {
+                    0
+                } else {
+                    7
+                };
                 return self.open(Editor {
                     member,
                     ..Editor::blank(kind, self.today + Days::new(days))
@@ -1329,6 +1400,23 @@ impl App {
                     });
                 }
             }
+            Message::EditLeave(id) => {
+                if let Some(leave) = self.leave.iter().find(|l| l.id == id) {
+                    return self.open(Editor {
+                        id,
+                        member: leave.member,
+                        title: leave.note.clone(),
+                        last: leave.last,
+                        part: leave.part,
+                        ..Editor::blank(Kind::Leave, leave.first)
+                    });
+                }
+            }
+            Message::PickLast(last) => self.edit(|e| {
+                e.picks_last = last;
+                e.month = if last { e.last } else { e.date };
+            }),
+            Message::Part(part) => self.edit(|e| e.part = part),
             Message::NoteText(action) => self.edit(|e| e.note.perform(action)),
             Message::Format(format) => self.edit(|e| format.apply(&mut e.note)),
             Message::ShowNotes(show) => self.show_notes = show,
@@ -1581,7 +1669,7 @@ impl App {
         } else {
             editor.title.trim().to_owned()
         };
-        if title.is_empty() {
+        if title.is_empty() && editor.kind != Kind::Leave {
             editor.error = Some(match editor.kind {
                 Kind::Member => "Enter a name.",
                 Kind::Note => "Write a note.",
@@ -1681,6 +1769,18 @@ impl App {
                 date,
                 text: title,
             }),
+            Kind::Leave => self.db.save_leave(&Leave {
+                id: editor.id,
+                member: editor.member,
+                first: editor.date,
+                last: editor.last,
+                part: if editor.last == editor.date {
+                    editor.part
+                } else {
+                    DayPart::Full
+                },
+                note: title,
+            }),
             Kind::Member => self.db.save_member(&Member {
                 id: editor.id,
                 name: title,
@@ -1743,6 +1843,14 @@ impl App {
                     .cloned()
                     .map(Deleted::Note),
                 self.db.delete_note(editor.id),
+            ),
+            Kind::Leave => (
+                self.leave
+                    .iter()
+                    .find(|l| l.id == editor.id)
+                    .cloned()
+                    .map(Deleted::Leave),
+                self.db.delete_leave(editor.id),
             ),
             // Developers are removed on their page, after a confirmation.
             Kind::Member => return,

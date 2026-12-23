@@ -5,11 +5,11 @@ use crate::gitlab::Review;
 use crate::model::*;
 use crate::reminders::describe;
 use crate::style;
-use crate::view::{dot, tick};
-use chrono::{Datelike, NaiveDate};
+use crate::view::{dot, scrolls, tick};
+use chrono::{Datelike, Days, NaiveDate};
 use iced::widget::markdown;
 use iced::widget::{
-    Column, Row, button, column, container, mouse_area, responsive, row, scrollable, space, text,
+    Column, Row, button, column, container, mouse_area, responsive, row, space, text,
 };
 use iced::{Center, Color, Element, Fill, FillPortion, Padding, mouse};
 
@@ -31,10 +31,12 @@ const WIDEST_COLUMNS: f32 = 1143.0;
 const TALLEST_REVIEWS: f32 = 420.0;
 /// How many 1:1 notes show before asking for the rest.
 const LATEST_NOTES: usize = 3;
+/// How far ahead the Team page lists leave.
+const LEAVE_AHEAD: Days = Days::new(14);
 
 impl App {
     pub fn team(&self) -> El<'_> {
-        let mut roster = column![].spacing(6);
+        let mut roster = column![].push(self.away_soon()).spacing(6);
         for member in &self.members {
             roster = roster.push(self.member_card(member));
         }
@@ -49,8 +51,7 @@ impl App {
         let selected = self.members.iter().find(|m| Some(m.id) == self.member);
         let page: El<'_> = match selected {
             Some(member) => responsive(move |size| {
-                scrollable(self.member_page(member, size.width))
-                    .style(style::scroll)
+                scrolls(self.member_page(member, size.width))
                     .height(Fill)
                     .into()
             })
@@ -74,16 +75,19 @@ impl App {
 
         row![
             column![
+                self.team_summary(),
                 row![
-                    container(self.team_summary()).width(Fill),
                     button(text("Weekly report").size(13))
                         .padding([5, 10])
-                        .style(style::quiet)
+                        .style(style::outline)
                         .on_press(Message::Report),
+                    button(text("Team leave").size(13))
+                        .padding([5, 10])
+                        .style(style::outline)
+                        .on_press(Message::TeamLeave),
                 ]
-                .spacing(8)
-                .align_y(Center),
-                scrollable(roster).style(style::scroll).height(Fill),
+                .spacing(8),
+                scrolls(roster).height(Fill),
                 self.gitlab_status(),
                 self.jira_status(),
             ]
@@ -125,6 +129,55 @@ impl App {
             style::c().muted
         };
         text(summary).size(14).color(color).into()
+    }
+
+    /// Who is away today and in the next two weeks.
+    fn away_soon(&self) -> Option<El<'_>> {
+        let mut list = column![].spacing(4);
+        let mut any = false;
+        for leave in &self.leave {
+            if leave.last < self.today || leave.first > self.today + LEAVE_AHEAD {
+                continue;
+            }
+            let Some(member) = self.members.iter().find(|m| m.id == leave.member) else {
+                continue;
+            };
+            any = true;
+            let color = if leave.covers(self.today) {
+                style::c().ageing
+            } else {
+                style::c().muted
+            };
+            list = list.push(
+                text(format!("{}: {}", member.name, leave.away_text(self.today)))
+                    .size(13)
+                    .color(color),
+            );
+        }
+        if !any && !self.members.is_empty() {
+            list = list.push(
+                text("Nobody away in the next 14 days")
+                    .size(13)
+                    .color(style::c().muted),
+            );
+        }
+        (!self.members.is_empty()).then(|| container(list).padding([2, 0]).into())
+    }
+
+    /// How much of the day the developer is away, if at all.
+    pub fn away(&self, member: i64, day: NaiveDate) -> Option<DayPart> {
+        self.leave
+            .iter()
+            .filter(|l| l.member == member && l.covers(day))
+            .map(|l| l.part)
+            // A morning and an afternoon make a full day.
+            .reduce(|a, b| if a == b { a } else { DayPart::Full })
+    }
+
+    /// Warns that something is due while the developer is away.
+    pub fn away_label<'a>(&self, member: i64, due: NaiveDate) -> Option<El<'a>> {
+        let part = self.away(member, due)?;
+        Some(tag(format!("Away that {}", part.noun()), style::c().ageing))
     }
 
     /// A framed block with a coloured heading, so that merge requests, work and
@@ -370,7 +423,7 @@ impl App {
         }
         let body = column![
             container(column![picks, facts.wrap()].spacing(10)).padding([12, 14]),
-            container(scrollable(list).style(style::scroll)).max_height(TALLEST_REVIEWS),
+            container(scrolls(list)).max_height(TALLEST_REVIEWS),
         ];
         Some(self.section(
             "Sprint",
@@ -561,9 +614,7 @@ impl App {
             }
             list = list.push(self.review_row(review, roomy));
         }
-        container(scrollable(list).style(style::scroll))
-            .max_height(TALLEST_REVIEWS)
-            .into()
+        container(scrolls(list)).max_height(TALLEST_REVIEWS).into()
     }
 
     fn review_row<'a>(&'a self, review: &'a Review, roomy: bool) -> El<'a> {
@@ -686,6 +737,14 @@ impl App {
             .align_y(Center),
             None => row![text("No open work").size(13).color(style::c().muted)],
         });
+        // The earliest that is not over: what they are on, or their next.
+        if let Some(leave) = self
+            .leave
+            .iter()
+            .find(|l| l.member == member.id && l.last >= self.today)
+        {
+            details = details.push(tag(leave.away_text(self.today), style::c().ageing));
+        }
         // Any blocked work counts, not only the current piece.
         for work in &self.work {
             if work.member == member.id
@@ -782,7 +841,18 @@ impl App {
             .iter()
             .filter(|n| n.member == member.id)
             .collect();
-        let count = done.len() + open.len() + finished.len() + agreed.len() + notes.len();
+        let (past, ahead): (Vec<_>, Vec<_>) = self
+            .leave
+            .iter()
+            .filter(|l| l.member == member.id)
+            .partition(|l| l.last < self.today);
+        let count = done.len()
+            + open.len()
+            + finished.len()
+            + agreed.len()
+            + notes.len()
+            + past.len()
+            + ahead.len();
 
         let remove = if self.confirm_member {
             let label = match count {
@@ -881,6 +951,24 @@ impl App {
             list.into(),
         );
 
+        let ahead_count = ahead.len();
+        let mut list = column![].spacing(8).padding(10);
+        if ahead.is_empty() {
+            list = list.push(container(empty("No leave planned.")).padding(4));
+        }
+        // What is over comes last, most recent first.
+        for leave in ahead.into_iter().chain(past.into_iter().rev()) {
+            list = list.push(self.leave_card(leave));
+        }
+        let leave = self.section(
+            "Leave",
+            "Leave",
+            ahead_count,
+            style::c().ageing,
+            Some(add("Add leave", Kind::Leave).into()),
+            list.into(),
+        );
+
         // Shown once GitLab knows who this is, so an empty list means "none".
         let known = matches!(self.fetched.accounts.get(&member.id), Some(Ok(_)));
         let beside = known && width >= SIDE_BY_SIDE;
@@ -912,6 +1000,7 @@ impl App {
                         .push(work)
                         .push(actions)
                         .push(notes)
+                        .push(leave)
                         .spacing(16)
                         .width(FillPortion(COLUMNS.1)),
                 ]
@@ -926,6 +1015,7 @@ impl App {
                 .push(work)
                 .push(actions)
                 .push(notes)
+                .push(leave)
                 .spacing(22)
                 .into()
         };
@@ -1007,6 +1097,9 @@ impl App {
             );
         }
         let mut details = column![text(&work.title).size(15).color(color), dates].spacing(6);
+        if !done {
+            details = details.push(self.away_label(work.member, work.due));
+        }
         if work.is_blocked()
             && let Some((reason, since)) = &work.blocker
         {
@@ -1077,19 +1170,34 @@ impl App {
     }
 
     fn note_card<'a>(&'a self, note: &'a Note) -> El<'a> {
-        let date = if note.date.year() == self.today.year() {
-            note.date.format("%a %-d %b")
-        } else {
-            note.date.format("%a %-d %b %Y")
-        };
         card(
             column![
-                text(date.to_string()).size(12).color(style::c().muted),
+                text(day_text(note.date, self.today))
+                    .size(12)
+                    .color(style::c().muted),
                 self.note_text(note)
             ]
             .spacing(5),
             false,
             Message::EditNote(note.id),
+        )
+    }
+
+    fn leave_card<'a>(&'a self, leave: &'a Leave) -> El<'a> {
+        let over = leave.last < self.today;
+        let color = if over {
+            style::c().muted
+        } else {
+            style::c().text
+        };
+        let reason =
+            (!leave.note.is_empty()).then(|| text(&leave.note).size(12).color(style::c().muted));
+        card(
+            column![text(leave.days(self.today)).size(14).color(color)]
+                .push(reason)
+                .spacing(5),
+            over,
+            Message::EditLeave(leave.id),
         )
     }
 
