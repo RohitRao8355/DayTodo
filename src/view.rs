@@ -882,6 +882,8 @@ impl App {
             (Kind::Member, _) => "Edit developer",
             (Kind::Gitlab, 0) => "Connect GitLab",
             (Kind::Gitlab, _) => "GitLab connection",
+            (Kind::Jira, 0) => "Connect Jira",
+            (Kind::Jira, _) => "Jira connection",
         };
         let member = self
             .members
@@ -896,6 +898,7 @@ impl App {
             Kind::Note => "What did you talk about?",
             Kind::Member => "Name",
             Kind::Gitlab => "https://gitlab.example.com",
+            Kind::Jira => "https://jira.example.com",
         };
         let title: El<'_> = if editor.kind == Kind::Note {
             column![
@@ -1065,10 +1068,19 @@ impl App {
                             .style(style::input),
                     ))
                     .push(note(
-                        "Used to find their merge requests that are waiting for your review.",
+                        "Used to find their merge requests in GitLab and their sprint in Jira. For Jira, an email works best.",
+                    ))
+                    .push(field(
+                        "Timesheet link, optional",
+                        text_input("https://", &editor.timesheet)
+                            .on_input(Message::Timesheet)
+                            .on_submit(Message::Save)
+                            .size(14)
+                            .padding([8, 12])
+                            .style(style::input),
                     ));
             }
-            Kind::Gitlab => {
+            Kind::Gitlab | Kind::Jira => {
                 let hint = if editor.id == 0 {
                     "Paste your token"
                 } else {
@@ -1085,21 +1097,25 @@ impl App {
                             .padding([8, 12])
                             .style(style::input),
                     ))
-                    .push(note(
+                    .push(note(if editor.kind == Kind::Jira {
+                        "In Jira, open your profile, then Personal Access Tokens, and create one. \
+                         It can do whatever your account can, but Daytodo only reads. The token is \
+                         saved on this computer, readable only by you."
+                    } else {
                         "In GitLab, open your profile preferences, then Access tokens, and make \
                          one with only the read_api scope. Daytodo never changes anything in \
-                         GitLab. The token is saved on this computer, readable only by you.",
-                    ));
+                         GitLab. The token is saved on this computer, readable only by you."
+                    }));
                 if editor.title.trim_start().starts_with("http://") {
                     fields = fields.push(
-                        text("This address is not encrypted, so others on the network could read your token. Use https if your GitLab supports it.")
+                        text("This address is not encrypted, so others on the network could read your token. Use https if your server supports it.")
                             .size(13)
                             .color(style::c().late),
                     );
                 }
             }
         }
-        let reminds = !matches!(editor.kind, Kind::Member | Kind::Gitlab);
+        let reminds = !matches!(editor.kind, Kind::Member | Kind::Gitlab | Kind::Jira);
         if reminds && !editor.start.trim().is_empty() {
             fields = fields.push(field(
                 "Remind me before",
@@ -1154,7 +1170,7 @@ impl App {
                 Kind::Action => "Delete item",
                 Kind::Note => "Delete note",
                 Kind::Member => "",
-                Kind::Gitlab => "Disconnect",
+                Kind::Gitlab | Kind::Jira => "Disconnect",
             };
             actions = actions.push(
                 button(text(label).size(14))
@@ -1170,7 +1186,7 @@ impl App {
             (Kind::Action, 0) => "Add action item",
             (Kind::Note, 0) => "Save note",
             (Kind::Member, 0) => "Add to team",
-            (Kind::Gitlab, 0) => "Connect",
+            (Kind::Gitlab | Kind::Jira, 0) => "Connect",
             _ => "Save changes",
         };
         actions = actions
@@ -1204,7 +1220,7 @@ impl App {
         } else {
             fields.into()
         };
-        let dated = !matches!(editor.kind, Kind::Member | Kind::Gitlab);
+        let dated = !matches!(editor.kind, Kind::Member | Kind::Gitlab | Kind::Jira);
         let panel = container(
             column![
                 text(heading).size(20).font(style::BOLD),

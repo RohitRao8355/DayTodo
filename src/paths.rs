@@ -19,7 +19,7 @@ pub fn data() -> Option<PathBuf> {
         .map(moved)
 }
 
-/// The GitLab connection.
+/// The GitLab and Jira connections.
 pub fn config() -> Option<PathBuf> {
     variable("XDG_CONFIG_HOME")
         .or_else(|| home(".config"))

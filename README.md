@@ -42,7 +42,7 @@ top bar icon.
 
 Each person's tasks stay on their own computer; nothing is shared between users.
 
-| System | Tasks | GitLab connection |
+| System | Tasks | GitLab and Jira connections |
 |---|---|---|
 | Ubuntu | `~/.local/share/daytodo` | `~/.config/daytodo` |
 | Mac | `~/Library/Application Support/daytodo` | the same folder |
@@ -79,6 +79,17 @@ backup over `daytodo.db`. Then log out and back in.
   reviewed that now waits on the developer. For me lists only merge requests where
   you are a reviewer; All adds the developer's other open ones. You can also filter
   by unresolved comments or drafts.
+- Connect Jira in Team to see each developer's sprint: their issues, statuses and
+  story points done out of the total, for the current sprint and the last three. An
+  issue that moved on to a later sprint shows as carried over in the earlier one.
+  It works with a company-hosted Jira (8.14 or newer, not Jira Cloud) and needs a
+  personal access token, kept in `~/.config/daytodo/jira.json`, readable only by you.
+  It checks every five minutes while open and only reads. Developers are found by
+  their email or username in Jira, or else by their exact full name.
+- Edit a developer to add a link to their timesheet. Timesheet at the top of their page
+  then opens it in your browser.
+- Click a section's heading on a developer's page to fold it. It stays folded for every
+  developer until you click it again.
 - Give a task, work or 1:1 item a time to be reminded before it, from 5 minutes to
   a day ahead. Events with a time can remind you too. `install.sh` adds a timer
   (`daytodo-remind.timer`) so this works while the window is closed. With GitLab
@@ -122,6 +133,7 @@ builds and publishes the files for all three systems.
 - `src/model.rs`: data types, recurrence and date arithmetic
 - `src/db.rs`: SQLite storage
 - `src/gitlab.rs`: reading merge requests from GitLab
+- `src/jira.rs`: reading sprints and story points from Jira
 - `src/reminders.rs`: desktop notifications
 - `src/paths.rs`: where each system keeps the files
 - `src/tray.rs`: the top bar icon (Linux)

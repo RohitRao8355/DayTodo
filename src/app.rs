@@ -2,6 +2,7 @@
 
 use crate::db::Db;
 use crate::gitlab::{self, Config, Fetched, Review, Scope};
+use crate::jira;
 use crate::link::{self, Request};
 use crate::model::*;
 use crate::quick::{self, Quick};
@@ -41,6 +42,25 @@ pub enum Kind {
     Member,
     /// The connection settings: address in `title`, token in `contact`.
     Gitlab,
+    /// The same for Jira.
+    Jira,
+}
+
+/// The Jira connection and what it last answered.
+#[derive(Default)]
+pub struct Jira {
+    pub config: Option<jira::Config>,
+    /// Where the connection is stored.
+    path: Option<PathBuf>,
+    /// The last good answer, kept while offline.
+    pub fetched: jira::Fetched,
+    pub fetching: bool,
+    pub error: Option<String>,
+    pub at: Option<NaiveTime>,
+    /// The sprint chosen on a developer's page, if not their current one.
+    pub sprint: Option<i64>,
+    request: u64,
+    requested: Option<Instant>,
 }
 
 /// Which merge requests to list.
@@ -96,8 +116,10 @@ pub struct Editor {
     pub status: Status,
     pub blocker: String,
     pub mine: bool,
-    /// Email or username, or the GitLab access token.
+    /// Email or username, or the GitLab or Jira access token.
     pub contact: String,
+    /// The address of a developer's timesheet.
+    pub timesheet: String,
     /// The text of a 1:1 note, or a task's notes.
     pub note: text_editor::Content,
     pub steps: Vec<Step>,
@@ -127,6 +149,7 @@ impl Editor {
             blocker: String::new(),
             mine: false,
             contact: String::new(),
+            timesheet: String::new(),
             note: text_editor::Content::new(),
             steps: Vec::new(),
             new_step: String::new(),
@@ -348,8 +371,16 @@ pub enum Message {
     NewMember,
     EditMember(i64),
     Contact(String),
+    Timesheet(String),
     GitlabSettings,
     Refresh,
+    JiraSettings,
+    RefreshJira,
+    /// The answer to the numbered request.
+    JiraFetched(u64, Result<jira::Fetched, String>),
+    Sprint(i64),
+    /// Fold or unfold a section of the developer's page.
+    Fold(&'static str),
     NewestFirst(bool),
     /// Also list merge requests that are not for the user to review.
     Everyones(bool),
@@ -426,6 +457,8 @@ pub struct App {
     pub member: Option<i64>,
     pub confirm_member: bool,
     pub show_done: bool,
+    /// The sections of a developer's page that show only their heading.
+    pub folded: Vec<String>,
     /// Older notes too, not only the latest.
     pub show_notes: bool,
     /// Also list merge requests that are not for the user to review.
@@ -438,6 +471,7 @@ pub struct App {
     pub socket: Option<PathBuf>,
     /// The database to check for reminders, unset in tests.
     pub reminders: Option<PathBuf>,
+    pub jira: Jira,
     pub gitlab: Option<Config>,
     /// Where the connection is stored.
     gitlab_path: Option<PathBuf>,
@@ -448,6 +482,19 @@ pub struct App {
     pub fetched_at: Option<NaiveTime>,
     request: u64,
     requested: Option<Instant>,
+}
+
+/// The token to save. An empty field keeps the saved one, which the caller only
+/// passes for the server it was made for.
+fn typed_token(typed: &str, saved: Option<&str>) -> Result<String, &'static str> {
+    match (typed.trim(), saved) {
+        ("", Some(token)) => Ok(token.to_owned()),
+        ("", None) => Err("Enter an access token for this address."),
+        (token, _) if token.contains(|c: char| !c.is_ascii_graphic()) => {
+            Err("The token has characters that do not belong in it.")
+        }
+        (token, _) => Ok(token.to_owned()),
+    }
 }
 
 pub const REFRESH_MINUTES: u64 = 5;
@@ -491,6 +538,7 @@ impl App {
             member: None,
             confirm_member: false,
             show_done: false,
+            folded: Vec::new(),
             show_notes: false,
             everyones: false,
             only: Only::Any,
@@ -498,6 +546,7 @@ impl App {
             window: None,
             socket: None,
             reminders: None,
+            jira: Jira::default(),
             gitlab: None,
             gitlab_path: None,
             fetched: Fetched::default(),
@@ -508,9 +557,18 @@ impl App {
             requested: None,
         };
         app.reload();
-        let settings = (|| Ok((app.db.look()?, app.db.notify()?, app.db.zoom()?)))();
+        let settings = (|| {
+            Ok((
+                app.db.look()?,
+                app.db.notify()?,
+                app.db.zoom()?,
+                app.db.folded()?,
+            ))
+        })();
         match settings {
-            Ok((look, notify, zoom)) => (app.look, app.notify, app.zoom) = (look, notify, zoom),
+            Ok((look, notify, zoom, folded)) => {
+                (app.look, app.notify, app.zoom, app.folded) = (look, notify, zoom, folded);
+            }
             Err::<_, rusqlite::Error>(error) => {
                 app.error = Some(format!("Your settings could not be read: {error}"));
             }
@@ -556,6 +614,94 @@ impl App {
         })
     }
 
+    /// Loads the Jira connection and, if there is one, asks for sprints.
+    pub fn connect_jira(mut self, path: Option<PathBuf>) -> (Self, Command<Message>) {
+        match path.as_deref().map(jira::Config::load) {
+            Some(Ok(config)) => self.jira.config = config,
+            Some(Err(error)) => {
+                self.error = Some(format!("The Jira connection could not be read: {error}"));
+            }
+            None => {}
+        }
+        self.jira.path = path;
+        let command = self.refresh_jira();
+        (self, command)
+    }
+
+    fn refresh_jira(&mut self) -> Command<Message> {
+        // Also makes any answer still on its way out of date.
+        self.jira.request += 1;
+        let Some(config) = self.jira.config.clone() else {
+            self.jira.fetching = false;
+            return Command::none();
+        };
+        self.jira.fetching = true;
+        self.jira.requested = Some(Instant::now());
+        let request = self.jira.request;
+        let members = self.members.clone();
+        let (send, receive) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || send.send(jira::fetch(&config, &members)));
+        Command::perform(receive, move |answer| {
+            let answer = answer.unwrap_or_else(|_| Err("The Jira check stopped early.".into()));
+            Message::JiraFetched(request, answer)
+        })
+    }
+
+    fn save_jira(&mut self) -> Command<Message> {
+        let Some(editor) = &mut self.editor else {
+            return Command::none();
+        };
+        let Some(url) = gitlab::clean_url(&editor.title) else {
+            editor.error = Some("Enter an address like https://jira.example.com.");
+            return Command::none();
+        };
+        let saved = self.jira.config.as_ref().filter(|c| c.url == url);
+        let token = match typed_token(&editor.contact, saved.map(|c| &*c.token)) {
+            Ok(token) => token,
+            Err(error) => {
+                editor.error = Some(error);
+                return Command::none();
+            }
+        };
+        let config = jira::Config { url, token };
+        let result = match &self.jira.path {
+            Some(path) => config.save(path).map_err(|e| e.to_string()),
+            None => Err("no settings folder was found".into()),
+        };
+        if let Err(error) = result {
+            self.error = Some(format!("The connection could not be saved: {error}"));
+            return Command::none();
+        }
+        self.editor = None;
+        self.error = None;
+        self.forget_sprints();
+        self.jira.config = Some(config);
+        self.refresh_jira()
+    }
+
+    fn disconnect_jira(&mut self) {
+        let removed = match &self.jira.path {
+            Some(path) => std::fs::remove_file(path),
+            None => Ok(()),
+        };
+        if let Err(error) = removed
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            self.error = Some(format!("The saved token could not be removed: {error}"));
+            return;
+        }
+        self.forget_sprints();
+    }
+
+    /// Back to not connected, ignoring any answer still on its way.
+    fn forget_sprints(&mut self) {
+        self.jira = Jira {
+            path: self.jira.path.take(),
+            request: self.jira.request + 1,
+            ..Jira::default()
+        };
+    }
+
     fn save_gitlab(&mut self) -> Command<Message> {
         let Some(editor) = &mut self.editor else {
             return Command::none();
@@ -564,19 +710,13 @@ impl App {
             editor.error = Some("Enter an address like https://gitlab.example.com.");
             return Command::none();
         };
-        // Keep the saved token only for the server it was made for.
         let saved = self.gitlab.as_ref().filter(|c| c.url == url);
-        let token = match (editor.contact.trim(), saved) {
-            ("", Some(config)) => config.token.clone(),
-            ("", None) => {
-                editor.error = Some("Enter an access token for this address.");
+        let token = match typed_token(&editor.contact, saved.map(|c| &*c.token)) {
+            Ok(token) => token,
+            Err(error) => {
+                editor.error = Some(error);
                 return Command::none();
             }
-            (token, _) if token.contains(|c: char| !c.is_ascii_graphic()) => {
-                editor.error = Some("The token has characters that do not belong in it.");
-                return Command::none();
-            }
-            (token, _) => token.to_owned(),
         };
         let config = Config {
             url,
@@ -1018,9 +1158,15 @@ impl App {
                         }
                     });
                 }
-                if !self.fetching && self.requested.is_some_and(|t| t.elapsed() > REFRESH_EVERY) {
-                    return self.refresh();
+                let due = |at: Option<Instant>| at.is_some_and(|t| t.elapsed() > REFRESH_EVERY);
+                let mut checks = Vec::new();
+                if !self.fetching && due(self.requested) {
+                    checks.push(self.refresh());
                 }
+                if !self.jira.fetching && due(self.jira.requested) {
+                    checks.push(self.refresh_jira());
+                }
+                return Command::batch(checks);
             }
             Message::NewMember => {
                 return self.open(Editor::blank(Kind::Member, self.today));
@@ -1031,11 +1177,13 @@ impl App {
                         id,
                         title: member.name.clone(),
                         contact: member.contact.clone(),
+                        timesheet: member.timesheet.clone(),
                         ..Editor::blank(Kind::Member, self.today)
                     });
                 }
             }
             Message::Contact(contact) => self.edit(|e| e.contact = contact),
+            Message::Timesheet(link) => self.edit(|e| e.timesheet = link),
             Message::GitlabSettings => {
                 return self.open(Editor {
                     title: self
@@ -1049,6 +1197,41 @@ impl App {
                 });
             }
             Message::Refresh => return self.refresh(),
+            Message::JiraSettings => {
+                let config = self.jira.config.as_ref();
+                return self.open(Editor {
+                    title: config.map(|c| c.url.clone()).unwrap_or_default(),
+                    // Offers "Disconnect" once there is something to undo.
+                    id: config.is_some().into(),
+                    ..Editor::blank(Kind::Jira, self.today)
+                });
+            }
+            Message::RefreshJira => return self.refresh_jira(),
+            Message::JiraFetched(request, answer) => {
+                if request == self.jira.request {
+                    self.jira.fetching = false;
+                    match answer {
+                        Ok(fetched) => {
+                            self.jira.fetched = fetched;
+                            self.jira.error = None;
+                            self.jira.at = Some(chrono::Local::now().time());
+                        }
+                        Err(error) => self.jira.error = Some(error),
+                    }
+                }
+            }
+            Message::Fold(key) => {
+                let mut folded = self.folded.clone();
+                folded.retain(|k| k != key);
+                if folded.len() == self.folded.len() {
+                    folded.push(key.to_owned());
+                }
+                let saved = self.db.save_folded(&folded);
+                if self.check(saved).is_some() {
+                    self.folded = folded;
+                }
+            }
+            Message::Sprint(id) => self.jira.sprint = Some(id),
             Message::NewestFirst(newest_first) => {
                 if let Some(config) = &mut self.gitlab {
                     config.newest_first = newest_first;
@@ -1088,6 +1271,7 @@ impl App {
             }
             Message::SelectMember(id) => {
                 self.member = Some(id);
+                self.jira.sprint = None;
                 self.confirm_member = false;
                 self.show_done = false;
                 self.show_notes = false;
@@ -1375,6 +1559,19 @@ impl App {
         if editor.kind == Kind::Gitlab {
             return self.save_gitlab();
         }
+        if editor.kind == Kind::Jira {
+            return self.save_jira();
+        }
+        let timesheet = match editor.timesheet.trim() {
+            "" => String::new(),
+            link => match gitlab::web_link(link) {
+                Some(link) => link,
+                None => {
+                    editor.error = Some("Enter a timesheet link that starts with https://.");
+                    return Command::none();
+                }
+            },
+        };
         editor.settle(self.today);
         // Typed but not added yet.
         editor.add_step();
@@ -1488,8 +1685,9 @@ impl App {
                 id: editor.id,
                 name: title,
                 contact: editor.contact.trim().to_owned(),
+                timesheet,
             }),
-            Kind::Gitlab => return Command::none(),
+            Kind::Gitlab | Kind::Jira => return Command::none(),
         };
         let kind = editor.kind;
         let id = result.as_ref().ok().copied();
@@ -1499,7 +1697,7 @@ impl App {
             if kind == Kind::Member {
                 self.member = id;
                 self.confirm_member = false;
-                return self.refresh();
+                return Command::batch([self.refresh(), self.refresh_jira()]);
             }
         }
         Command::none()
@@ -1549,6 +1747,7 @@ impl App {
             // Developers are removed on their page, after a confirmation.
             Kind::Member => return,
             Kind::Gitlab => return self.disconnect(),
+            Kind::Jira => return self.disconnect_jira(),
         };
         if self.stored(result) {
             self.deleted = deleted;

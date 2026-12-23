@@ -19,6 +19,8 @@ type El<'a> = Element<'a, Message>;
 const SIDE_BY_SIDE: f32 = 700.0;
 /// Below this, a merge request's dates go under its title.
 const ROOMY_REVIEWS: f32 = 520.0;
+/// Below this, the buttons go under the developer's name.
+const ROOMY_HEADING: f32 = 520.0;
 /// How the two columns share the width.
 const COLUMNS: (u16, u16) = (11, 9);
 /// Both columns together. Keeps a row's ends close enough to read as one in a
@@ -83,6 +85,7 @@ impl App {
                 .align_y(Center),
                 scrollable(roster).style(style::scroll).height(Fill),
                 self.gitlab_status(),
+                self.jira_status(),
             ]
             .spacing(12)
             .width(290),
@@ -122,6 +125,53 @@ impl App {
             style::c().muted
         };
         text(summary).size(14).color(color).into()
+    }
+
+    /// A framed block with a coloured heading, so that merge requests, work and
+    /// action items cannot be mistaken for one another. Clicking the heading
+    /// folds it, for every developer; `key` is what that is remembered by.
+    fn section<'a>(
+        &self,
+        key: &'static str,
+        title: impl text::IntoFragment<'a>,
+        count: usize,
+        color: Color,
+        control: Option<El<'a>>,
+        body: El<'a>,
+    ) -> El<'a> {
+        let open = !self.folded.iter().any(|k| k == key);
+        let fold = button(
+            row![
+                dot(color, 10.0),
+                text(title).size(16).font(style::BOLD),
+                text(count).size(15).color(color),
+                space().width(Fill),
+                // The bundled font has no triangles.
+                text(if open { "\u{2212}" } else { "+" })
+                    .size(18)
+                    .color(style::c().muted),
+            ]
+            .spacing(10)
+            .align_y(Center)
+            .height(32),
+        )
+        .width(Fill)
+        .padding(0)
+        .style(style::heading)
+        .on_press(Message::Fold(key));
+        let head = row![fold].push(control).spacing(10).align_y(Center);
+        container(
+            column![
+                container(head)
+                    .padding([7, 14])
+                    .style(style::section_head(color, open)),
+            ]
+            .push(open.then_some(body)),
+        )
+        .padding(1)
+        .width(Fill)
+        .style(style::outlined(style::c().base, style::c().line, 8.0))
+        .into()
     }
 
     /// How fresh the merge requests are, or a way to connect.
@@ -170,6 +220,168 @@ impl App {
             .into()
     }
 
+    /// How fresh the sprints are, or a way to connect.
+    fn jira_status(&self) -> El<'_> {
+        let small = |label, message| {
+            button(text(label).size(12))
+                .padding([4, 8])
+                .style(style::quiet)
+                .on_press(message)
+        };
+        if self.jira.config.is_none() {
+            return button(text("Connect Jira to see sprints").size(13))
+                .width(Fill)
+                .padding([9, 12])
+                .style(style::quiet)
+                .on_press(Message::JiraSettings)
+                .into();
+        }
+        let state = if self.jira.fetching {
+            "Checking Jira".to_owned()
+        } else if let Some(at) = self.jira.at {
+            format!("Jira checked at {}", at.format("%H:%M"))
+        } else {
+            "Jira not checked yet".to_owned()
+        };
+        let error = self.jira.error.as_ref();
+        column![]
+            .push(error.map(|e| text(e).size(13).color(style::c().late)))
+            .push(
+                row![
+                    text(state).size(12).color(style::c().muted).width(Fill),
+                    small("Refresh", Message::RefreshJira),
+                    small("Connection", Message::JiraSettings),
+                ]
+                .align_y(Center),
+            )
+            .spacing(6)
+            .into()
+    }
+
+    /// The member's issues and story points in one sprint, once Jira knows who
+    /// this is.
+    fn sprint_section(&self, member: i64) -> Option<El<'_>> {
+        let jira = &self.jira.fetched;
+        if !matches!(jira.accounts.get(&member), Some(Ok(_))) {
+            return None;
+        }
+        let sprints = jira.sprints(member);
+        let chosen = sprints
+            .iter()
+            .find(|s| Some(s.id) == self.jira.sprint)
+            .or(sprints.first());
+        let Some(&sprint) = chosen else {
+            let body = container(empty("Nothing in a current or recent sprint.")).padding(14);
+            return Some(self.section("Sprint", "Sprint", 0, style::c().today, None, body.into()));
+        };
+
+        let picks = Row::with_children(sprints.iter().map(|s| {
+            button(text(s.name.clone()).size(13))
+                .padding([5, 10])
+                .style(style::choice(s.id == sprint.id))
+                .on_press(Message::Sprint(s.id))
+                .into()
+        }))
+        .spacing(2)
+        .wrap()
+        .vertical_spacing(6);
+        let points = jira.points(member, sprint);
+        let mut facts = row![
+            text(format!("{} of {} points done", points.done, points.total))
+                .size(15)
+                .font(style::BOLD)
+        ]
+        .spacing(12)
+        .align_y(Center);
+        if let Some(end) = sprint.end {
+            let verb = if !sprint.active {
+                "Ended"
+            } else if end < self.today {
+                "Was due to end"
+            } else {
+                "Ends"
+            };
+            facts = facts.push(
+                text(format!("{verb} {}", end.format("%a %-d %b")))
+                    .size(12)
+                    .color(style::c().muted),
+            );
+        }
+        if points.missing > 0 {
+            facts = facts.push(
+                text(format!("{} not estimated", points.missing))
+                    .size(12)
+                    .color(style::c().ageing),
+            );
+        }
+
+        let mut list = column![];
+        let mut count = 0;
+        for issue in jira.issues_in(member, sprint.id) {
+            count += 1;
+            let (status, color) = if issue.carried_over(sprint) {
+                ("Carried over", style::c().ageing)
+            } else if issue.done {
+                (&*issue.status, style::c().today)
+            } else {
+                (&*issue.status, style::c().muted)
+            };
+            let estimate = column![
+                text(issue.points.map_or("-".into(), |p| p.to_string()))
+                    .size(18)
+                    .font(style::BOLD),
+                text(if issue.points == Some(1.0) {
+                    "point"
+                } else {
+                    "points"
+                })
+                .size(11)
+                .color(style::c().muted),
+            ]
+            .width(48)
+            .align_x(Center);
+            let details = column![
+                text(&issue.title).size(14),
+                row![
+                    text(&issue.key)
+                        .size(12)
+                        .font(style::BOLD)
+                        .color(style::c().event),
+                    text(status).size(12).color(color),
+                ]
+                .spacing(12),
+            ]
+            .spacing(4)
+            .width(Fill);
+            list = list
+                .push(
+                    container(space())
+                        .width(Fill)
+                        .height(1)
+                        .style(style::fill(style::c().line, 0.0)),
+                )
+                .push(
+                    button(row![estimate, details].spacing(12).align_y(Center))
+                        .width(Fill)
+                        .padding([9, 14])
+                        .style(style::list_row)
+                        .on_press(Message::OpenLink(issue.url.clone())),
+                );
+        }
+        let body = column![
+            container(column![picks, facts.wrap()].spacing(10)).padding([12, 14]),
+            container(scrollable(list).style(style::scroll)).max_height(TALLEST_REVIEWS),
+        ];
+        Some(self.section(
+            "Sprint",
+            "Sprint",
+            count,
+            style::c().today,
+            None,
+            body.into(),
+        ))
+    }
+
     fn reviews(&self, member: i64) -> impl Iterator<Item = &Review> {
         self.fetched
             .reviews
@@ -202,6 +414,16 @@ impl App {
         }
     }
 
+    /// Whose sprint is shown, or why there is none.
+    fn jira_account(&self, member: i64) -> Option<El<'_>> {
+        let account = self.jira.fetched.accounts.get(&member)?;
+        let (label, color) = match account {
+            Ok(name) => (format!("{name} in Jira"), style::c().muted),
+            Err(problem) => (problem.clone(), style::c().late),
+        };
+        Some(text(label).size(13).color(color).into())
+    }
+
     /// Newest and oldest are by the date the merge request was opened.
     pub fn sorted_reviews(&self, member: i64) -> Vec<&Review> {
         self.sorted(&self.fetched.reviews, member)
@@ -228,7 +450,8 @@ impl App {
         let waiting = self.sorted(&self.fetched.waiting, member.id);
         let count = waiting.len();
         (count > 0).then(|| {
-            section(
+            self.section(
+                "Waiting on",
                 format!("Waiting on {}", member.name),
                 count,
                 style::c().ageing,
@@ -297,7 +520,14 @@ impl App {
         } else {
             self.review_list(reviews, roomy)
         };
-        section("Other open", count, style::c().muted, None, list)
+        self.section(
+            "Other open",
+            "Other open",
+            count,
+            style::c().muted,
+            None,
+            list,
+        )
     }
 
     fn review_section(&self, member: i64, roomy: bool) -> El<'_> {
@@ -308,7 +538,14 @@ impl App {
         } else {
             self.review_list(reviews, roomy)
         };
-        section("To review", count, style::c().event, None, list)
+        self.section(
+            "To review",
+            "To review",
+            count,
+            style::c().event,
+            None,
+            list,
+        )
     }
 
     fn review_list<'a>(&'a self, reviews: Vec<&'a Review>, roomy: bool) -> El<'a> {
@@ -460,6 +697,17 @@ impl App {
             }
         }
 
+        for sprint in self.jira.fetched.sprints(member.id) {
+            if sprint.active {
+                let points = self.jira.fetched.points(member.id, sprint);
+                let label = format!(
+                    "{}: {} of {} points",
+                    sprint.name, points.done, points.total
+                );
+                details = details.push(tag(label, style::c().today));
+            }
+        }
+
         let theirs = || {
             self.fetched
                 .waiting
@@ -566,7 +814,8 @@ impl App {
         for item in open {
             work = work.push(self.work_card(item));
         }
-        let work = section(
+        let work = self.section(
+            "Work",
             "Work",
             open_count,
             style::c().work,
@@ -589,7 +838,8 @@ impl App {
         for action in agreed {
             actions = actions.push(self.action_card(action, who(action)));
         }
-        let actions = section(
+        let actions = self.section(
+            "1:1 action items",
             "1:1 action items",
             agreed_count,
             style::c().action,
@@ -622,7 +872,8 @@ impl App {
                     .on_press(Message::ShowNotes(!self.show_notes)),
             );
         }
-        let notes = section(
+        let notes = self.section(
+            "1:1 notes",
             "1:1 notes",
             note_count,
             style::c().muted,
@@ -649,13 +900,18 @@ impl App {
                 )
                 .spacing(if beside { 16 } else { 22 })
         });
+        let sprint = self.sprint_section(member.id);
         let sections: El<'_> = if beside {
             // On the columns themselves a maximum would do nothing: their share
             // of the row is also their minimum.
             container(
                 row![
                     container(column![].push(reviews)).width(FillPortion(COLUMNS.0)),
-                    column![work, actions, notes]
+                    column![]
+                        .push(sprint)
+                        .push(work)
+                        .push(actions)
+                        .push(notes)
                         .spacing(16)
                         .width(FillPortion(COLUMNS.1)),
                 ]
@@ -665,6 +921,7 @@ impl App {
             .into()
         } else {
             column![]
+                .push(sprint)
                 .push(reviews)
                 .push(work)
                 .push(actions)
@@ -673,22 +930,34 @@ impl App {
                 .into()
         };
 
+        let timesheet = (!member.timesheet.is_empty()).then(|| {
+            button(text("Timesheet").size(13))
+                .style(style::quiet)
+                .on_press(Message::OpenLink(member.timesheet.clone()))
+        });
+        let buttons = row![]
+            .push(timesheet)
+            .push(
+                button(text("1:1 agenda").size(13))
+                    .style(style::quiet)
+                    .on_press(Message::Agenda(member.id)),
+            )
+            .push(
+                button(text("Edit").size(13))
+                    .style(style::quiet)
+                    .on_press(Message::EditMember(member.id)),
+            )
+            .push(remove);
+        let name = text(&member.name).size(22).font(style::BOLD).width(Fill);
+        let heading: El<'_> = if width >= ROOMY_HEADING {
+            row![name, buttons].align_y(Center).into()
+        } else {
+            column![name, buttons.wrap()].spacing(4).into()
+        };
         let mut page = column![
-            column![
-                row![
-                    text(&member.name).size(22).font(style::BOLD).width(Fill),
-                    button(text("1:1 agenda").size(13))
-                        .style(style::quiet)
-                        .on_press(Message::Agenda(member.id)),
-                    button(text("Edit").size(13))
-                        .style(style::quiet)
-                        .on_press(Message::EditMember(member.id)),
-                    remove
-                ]
-                .align_y(Center),
-                self.contact(member),
-            ]
-            .spacing(4),
+            column![heading, self.contact(member),]
+                .push(self.jira_account(member.id))
+                .spacing(4),
         ]
         .push(sections)
         .spacing(22)
@@ -887,37 +1156,6 @@ fn tag<'a>(label: String, color: Color) -> El<'a> {
         .padding([3, 8])
         .style(style::fill(color.scale_alpha(0.12), 5.0))
         .into()
-}
-
-/// A framed block with a coloured heading, so that merge requests, work and
-/// action items cannot be mistaken for one another.
-fn section<'a>(
-    title: impl text::IntoFragment<'a>,
-    count: usize,
-    color: Color,
-    control: Option<El<'a>>,
-    body: El<'a>,
-) -> El<'a> {
-    let head = row![
-        dot(color, 10.0),
-        text(title).size(16).font(style::BOLD),
-        text(count).size(15).color(color),
-        space().width(Fill),
-    ]
-    .push(control)
-    .spacing(10)
-    .align_y(Center)
-    .height(32);
-    container(column![
-        container(head)
-            .padding([7, 14])
-            .style(style::section_head(color)),
-        body
-    ])
-    .padding(1)
-    .width(Fill)
-    .style(style::outlined(style::c().base, style::c().line, 8.0))
-    .into()
 }
 
 fn empty(message: &str) -> El<'_> {

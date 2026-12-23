@@ -632,6 +632,89 @@ fn connect_to_gitlab_and_see_what_waits_for_review() {
 }
 
 #[test]
+fn connect_to_jira_and_see_points_by_sprint() {
+    let dir = std::env::temp_dir().join(format!("daytodo-jira-{}", std::process::id()));
+    let path = dir.join("jira.json");
+    let (mut app, _) = with_member("Maya");
+    app = app.connect_jira(Some(path.clone())).0;
+    assert!(!app.jira.fetching, "nothing is sent before connecting");
+
+    let (url, _) = crate::gitlab::tests::server(crate::jira::tests::sample);
+    click(&mut app, "Connect Jira to see sprints");
+    let _ = app.update(Message::Title(format!("{url}/")));
+    click(&mut app, "Connect");
+    assert!(app.editor.as_ref().unwrap().error.is_some());
+    let _ = app.update(Message::Contact("secret".into()));
+    click(&mut app, "Connect");
+    assert!(app.editor.is_none() && app.jira.fetching && path.exists());
+
+    let answer = jira::fetch(app.jira.config.as_ref().unwrap(), &app.members);
+    let old = app.jira.request - 1;
+    let _ = app.update(Message::JiraFetched(old, Err("old".into())));
+    assert!(app.jira.fetching, "an outdated answer is ignored");
+    let _ = app.update(Message::JiraFetched(app.jira.request, answer));
+    ui(&mut app, |ui| {
+        assert!(ui.find("Maya Lee in Jira").is_ok());
+        assert!(ui.find("Sprint 5: 5 of 7.5 points").is_ok());
+        assert!(ui.find("5 of 7.5 points done").is_ok());
+        assert!(ui.find("1 not estimated").is_ok());
+        assert!(ui.find("Cart total").is_ok());
+        assert!(ui.find("Finished before").is_err());
+    });
+    click(&mut app, "Sprint 4, web");
+    ui(&mut app, |ui| {
+        assert!(ui.find("3 of 8 points done").is_ok());
+        assert!(ui.find("Carried over").is_ok());
+        assert!(ui.find("Cart total").is_err());
+    });
+
+    // A saved token is never sent to a different address.
+    let _ = app.update(Message::JiraSettings);
+    let _ = app.update(Message::Title("https://other.example.com".into()));
+    click(&mut app, "Save changes");
+    assert!(app.editor.as_ref().unwrap().error.is_some());
+    click(&mut app, "Disconnect");
+    assert!(app.jira.config.is_none() && !path.exists());
+    ui(&mut app, |ui| assert!(ui.find("Cart total").is_err()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_timesheet_link_is_saved_and_offered() {
+    let (mut app, id) = with_member("Maya");
+    ui(&mut app, |ui| assert!(ui.find("Timesheet").is_err()));
+    let _ = app.update(Message::EditMember(id));
+    let _ = app.update(Message::Timesheet("file:///etc/passwd".into()));
+    let _ = app.update(Message::Save);
+    assert!(app.editor.as_ref().unwrap().error.is_some());
+    let _ = app.update(Message::Timesheet("sheets.example.com/a#gid=7".into()));
+    let _ = app.update(Message::Save);
+    let link = "https://sheets.example.com/a#gid=7";
+    assert_eq!(app.members[0].timesheet, link);
+    // Not clicked for real: that would open a browser.
+    let mut ui = simulator(app.view());
+    ui.click("Timesheet").unwrap();
+    let sent: Vec<_> = ui.into_messages().collect();
+    assert!(matches!(&sent[..], [Message::OpenLink(url)] if url == link));
+}
+
+#[test]
+fn sections_fold_and_stay_folded() {
+    let (mut app, _) = with_member("Maya");
+    click(&mut app, "Work");
+    ui(&mut app, |ui| {
+        assert!(ui.find("No open work.").is_err());
+        assert!(ui.find("Add work").is_ok(), "still at hand");
+        assert!(ui.find("No notes from your 1:1s yet.").is_ok());
+    });
+    let mut app = App::new(app.db, app.today);
+    app.mode = Mode::Team;
+    assert_eq!(app.folded, ["Work"]);
+    click(&mut app, "Work");
+    ui(&mut app, |ui| assert!(ui.find("No open work.").is_ok()));
+}
+
+#[test]
 fn merge_requests_can_be_filtered() {
     let (mut app, _) = with_member("Maya");
     let (url, _) = crate::gitlab::tests::server(crate::gitlab::tests::sample);
@@ -1558,6 +1641,7 @@ fn shots() {
                 id: 0,
                 name: name.into(),
                 contact: format!("{}@example.com", name.to_lowercase()),
+                timesheet: "https://sheets.example.com".into(),
             })
             .unwrap();
     }
@@ -1684,7 +1768,17 @@ fn shots() {
         review.since = review.opened.date_naive();
         app.fetched.reviews.push(review);
     }
+    let (url, _) = crate::gitlab::tests::server(crate::jira::tests::sample);
+    app.jira.config = Some(jira::Config {
+        url,
+        token: "secret".into(),
+    });
+    app.jira.fetched = jira::fetch(app.jira.config.as_ref().unwrap(), &app.members).unwrap();
+    app.jira.at = parse_time("17:40");
     shot(&app, "team");
+    app.folded = vec!["To review".into(), "Sprint".into()];
+    shot(&app, "team-folded");
+    app.folded.clear();
     shot_at(&app, "team-wide", Size::new(1860.0, 1000.0));
     shot_at(&app, "team-small", Size::new(1000.0, 640.0));
     let mine = app.fetched.clone();

@@ -121,6 +121,11 @@ ALTER TABLE actions ADD COLUMN finished TEXT;
 PRAGMA user_version = 9;
 ";
 
+const SCHEMA_TIMESHEET: &str = "
+ALTER TABLE members ADD COLUMN timesheet TEXT NOT NULL DEFAULT '';
+PRAGMA user_version = 10;
+";
+
 /// How many daily backups are kept.
 pub const BACKUPS: usize = 14;
 
@@ -201,6 +206,9 @@ impl Db {
         }
         if version < 9 {
             tx.execute_batch(SCHEMA_FINISHED)?;
+        }
+        if version < 10 {
+            tx.execute_batch(SCHEMA_TIMESHEET)?;
         }
         tx.commit()?;
         Ok(Self { conn })
@@ -443,6 +451,16 @@ impl Db {
         set(&self.conn, "theme", look.name())
     }
 
+    /// The folded sections of a developer's page, one per line.
+    pub fn folded(&self) -> Result<Vec<String>> {
+        let saved = setting(&self.conn, "folded")?.unwrap_or_default();
+        Ok(saved.lines().map(str::to_owned).collect())
+    }
+
+    pub fn save_folded(&self, folded: &[String]) -> Result<()> {
+        set(&self.conn, "folded", &folded.join("\n"))
+    }
+
     /// The text size in percent, one of `ZOOMS`; 100 until changed.
     pub fn zoom(&self) -> Result<u16> {
         let saved = setting(&self.conn, "zoom")?.and_then(|z| z.parse().ok());
@@ -587,12 +605,13 @@ impl Db {
 
     pub fn members(&self) -> Result<Vec<Member>> {
         self.conn
-            .prepare("SELECT id, name, contact FROM members ORDER BY id")?
+            .prepare("SELECT id, name, contact, timesheet FROM members ORDER BY id")?
             .query_map([], |r| {
                 Ok(Member {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     contact: r.get(2)?,
+                    timesheet: r.get(3)?,
                 })
             })?
             .collect()
@@ -682,10 +701,11 @@ impl Db {
     /// Updates in place: replacing the row would delete the member's items.
     pub fn save_member(&self, m: &Member) -> Result<i64> {
         self.conn.query_row(
-            "INSERT INTO members (id, name, contact) VALUES (?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name, contact = excluded.contact
+            "INSERT INTO members (id, name, contact, timesheet) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, contact = excluded.contact,
+                 timesheet = excluded.timesheet
              RETURNING id",
-            params![(m.id != 0).then_some(m.id), m.name, m.contact],
+            params![(m.id != 0).then_some(m.id), m.name, m.contact, m.timesheet],
             |r| r.get(0),
         )
     }
@@ -953,6 +973,7 @@ mod tests {
             id: 0,
             name: "Maya".into(),
             contact: "maya@example.com".into(),
+            timesheet: String::new(),
         })
         .unwrap();
 

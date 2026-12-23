@@ -31,36 +31,46 @@ pub fn default_path() -> Option<PathBuf> {
 impl Config {
     /// `Ok(None)` when GitLab has not been connected.
     pub fn load(path: &Path) -> Result<Option<Self>, String> {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| format!("{}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
+        load(path)
     }
 
     /// Writes a file that only the current user can read.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // A fresh file gets its permissions before the token goes in, and the
-        // rename means a crash never leaves half a file.
-        let draft = path.with_extension("json.new");
-        match std::fs::remove_file(&draft) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&draft)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
-        file.sync_all()?;
-        std::fs::rename(draft, path)
+        save(self, path)
     }
+}
+
+/// Reads a connection file; `Ok(None)` when there is none.
+pub fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Writes a connection file that only the current user can read.
+pub fn save(config: &impl Serialize, path: &Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // A fresh file gets its permissions before the token goes in, and the
+    // rename means a crash never leaves half a file.
+    let draft = path.with_extension("json.new");
+    match std::fs::remove_file(&draft) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&draft)?;
+    file.write_all(&serde_json::to_vec(config)?)?;
+    file.sync_all()?;
+    std::fs::rename(draft, path)
 }
 
 /// Accepts "gitlab.example.com" or a full address, including a sub-path.
@@ -78,6 +88,24 @@ pub fn clean_url(input: &str) -> Option<String> {
     let valid =
         !host.is_empty() && !host.contains(|c: char| c.is_whitespace() || "@?#".contains(c));
     valid.then(|| url.to_owned())
+}
+
+/// A web page to open later. Unlike a server's address it may have a query or
+/// a fragment, which links to one sheet of a spreadsheet do.
+pub fn web_link(input: &str) -> Option<String> {
+    let input = input.trim();
+    let url = if input.contains("://") {
+        input.to_owned()
+    } else {
+        format!("https://{input}")
+    };
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let valid = !rest.is_empty()
+        && !rest.starts_with('/')
+        && !rest.contains(|c: char| c.is_whitespace() || c.is_control());
+    valid.then_some(url)
 }
 
 /// An open merge request by someone on the team.
@@ -385,10 +413,9 @@ pub enum Scope {
     All,
 }
 
-/// Blocking. Finds each member's open merge requests that the owner of the
-/// token reviews, and with `Scope::All` their other open ones as well.
-pub fn fetch(config: &Config, members: &[Member], scope: Scope) -> Result<Fetched, String> {
-    let agent: Agent = Agent::config_builder()
+/// For requests that carry a token.
+pub fn agent() -> Agent {
+    Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .http_status_as_error(false)
         // Following a redirect could hand the token to another server.
@@ -400,8 +427,16 @@ pub fn fetch(config: &Config, members: &[Member], scope: Scope) -> Result<Fetche
                 .build(),
         )
         .build()
-        .into();
-    let client = Client { agent, config };
+        .into()
+}
+
+/// Blocking. Finds each member's open merge requests that the owner of the
+/// token reviews, and with `Scope::All` their other open ones as well.
+pub fn fetch(config: &Config, members: &[Member], scope: Scope) -> Result<Fetched, String> {
+    let client = Client {
+        agent: agent(),
+        config,
+    };
     let me: User = client.get("user", &[])?;
 
     let mut fetched = Fetched::default();
@@ -490,7 +525,7 @@ pub mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
-    /// A pretend GitLab. Returns its address and the request lines it saw.
+    /// A pretend GitLab or Jira. Returns its address and the request lines it saw.
     pub fn server(
         answer: impl Fn(&str) -> (u16, String) + Send + 'static,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
@@ -507,9 +542,10 @@ pub mod tests {
                     .map(|l| l.unwrap())
                     .take_while(|l| !l.is_empty())
                     .collect();
-                let allowed = headers
-                    .iter()
-                    .any(|h| h.eq_ignore_ascii_case("private-token: secret"));
+                let allowed = headers.iter().any(|h| {
+                    h.eq_ignore_ascii_case("private-token: secret")
+                        || h.eq_ignore_ascii_case("authorization: bearer secret")
+                });
                 let path = request.split(' ').nth(1).unwrap().to_owned();
                 let (status, body) = if allowed {
                     answer(&path)
@@ -603,6 +639,7 @@ pub mod tests {
             id,
             name: name.into(),
             contact: contact.into(),
+            timesheet: String::new(),
         }
     }
 
@@ -749,6 +786,19 @@ pub mod tests {
         );
         for bad in ["", "https://", "ftp://x", "a b", "https://me:pw@host"] {
             assert_eq!(clean(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn links_keep_their_sheet() {
+        let sheet = "https://docs.example.com/d/1/edit?usp=sharing#gid=7";
+        assert_eq!(web_link(sheet).as_deref(), Some(sheet));
+        assert_eq!(
+            web_link(" sheets.example.com/a ").as_deref(),
+            Some("https://sheets.example.com/a")
+        );
+        for bad in ["", "https://", "file:///etc/passwd", "my sheet"] {
+            assert_eq!(web_link(bad), None, "{bad}");
         }
     }
 

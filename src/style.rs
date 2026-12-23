@@ -361,12 +361,21 @@ pub fn picker_day(
 }
 
 /// The tinted strip at the top of a team section.
-pub fn section_head(color: Color) -> impl Fn(&Theme) -> container::Style {
+pub fn section_head(color: Color, open: bool) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(color.scale_alpha(0.12).into()),
-        border: border::rounded(border::top(7)),
+        border: border::rounded(if open {
+            border::top(7)
+        } else {
+            border::radius(7)
+        }),
         ..Default::default()
     }
+}
+
+/// A heading to click, which only its text gives away.
+pub fn heading(_: &Theme, status: button::Status) -> button::Style {
+    plain(None, if hovered(status) { c().today } else { c().text })
 }
 
 /// A row in a list, with no box of its own until the pointer is on it.

@@ -5,6 +5,7 @@ mod app;
 mod autostart;
 mod db;
 mod gitlab;
+mod jira;
 mod link;
 mod model;
 mod paths;
@@ -64,9 +65,10 @@ fn main() -> ExitCode {
         let mut app = app::App::new(db, chrono::Local::now().date_naive());
         app.reminders = Some(path.clone());
         app.socket = Some(socket.clone());
-        let (mut app, connect) = app.connect(gitlab::default_path());
+        let (app, connect) = app.connect(gitlab::default_path());
+        let (mut app, sprints) = app.connect_jira(jira::default_path());
         let open = app.update(app::Message::Asked(request));
-        (app, iced::Task::batch([open, connect]))
+        (app, iced::Task::batch([open, connect, sprints]))
     };
     // A daemon may swap its window for a new one; it ends when that is closed.
     let result = iced::daemon(boot, app::App::update, view)

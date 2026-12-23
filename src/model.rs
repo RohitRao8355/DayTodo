@@ -316,6 +316,8 @@ pub struct Member {
     pub name: String,
     /// Email or GitLab username, empty if not given.
     pub contact: String,
+    /// The address of their timesheet, empty if not given.
+    pub timesheet: String,
 }
 
 /// Something a developer is working on.
