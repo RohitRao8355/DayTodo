@@ -26,6 +26,7 @@ impl App {
             Mode::Week => self.week(),
             Mode::Day => self.day(),
             Mode::Team => self.team(),
+            Mode::Features => self.features_page(),
             Mode::Settings => self.settings(),
         };
         let main = column![self.header(), body]
@@ -120,6 +121,7 @@ impl App {
             ("W", "Week", Message::Show(Mode::Week)),
             ("D", "Day", Message::Show(Mode::Day)),
             ("P", "Team", Message::Show(Mode::Team)),
+            ("F", "Features", Message::Show(Mode::Features)),
             ("T", "Today", Message::GoToday),
         ]
         .map(|(letter, name, message)| {
@@ -219,6 +221,7 @@ impl App {
             Mode::Week => week_title(week_start(self.focus)),
             Mode::Day => self.focus.format("%A, %-d %B %Y").to_string(),
             Mode::Team => "Team".into(),
+            Mode::Features => "Features".into(),
             Mode::Settings => "Settings".into(),
         };
         // The same highlight today gets in the other views.
@@ -237,17 +240,18 @@ impl App {
                 .on_press(Message::Show(mode))
         };
         // Only the calendar views have a date to step through.
-        let steps = (!matches!(self.mode, Mode::Team | Mode::Settings)).then(|| {
-            row![
-                arrow("‹", Message::Step(-1)),
-                button(text("Today").size(14))
-                    .padding([6, 12])
-                    .style(style::quiet)
-                    .on_press(Message::GoToday),
-                arrow("›", Message::Step(1)),
-            ]
-            .align_y(Center)
-        });
+        let steps =
+            (!matches!(self.mode, Mode::Team | Mode::Features | Mode::Settings)).then(|| {
+                row![
+                    arrow("‹", Message::Step(-1)),
+                    button(text("Today").size(14))
+                        .padding([6, 12])
+                        .style(style::quiet)
+                        .on_press(Message::GoToday),
+                    arrow("›", Message::Step(1)),
+                ]
+                .align_y(Center)
+            });
         row![
             container(title).width(Fill),
             container(
@@ -255,7 +259,8 @@ impl App {
                     switch("Month", Mode::Month),
                     switch("Week", Mode::Week),
                     switch("Day", Mode::Day),
-                    switch("Team", Mode::Team)
+                    switch("Team", Mode::Team),
+                    switch("Features", Mode::Features)
                 ]
                 .spacing(2)
             )
@@ -884,6 +889,8 @@ impl App {
             (Kind::Leave, _) => "Edit leave",
             (Kind::Member, 0) => "Add developer",
             (Kind::Member, _) => "Edit developer",
+            (Kind::Feature, 0) => "New feature",
+            (Kind::Feature, _) => "Edit feature",
             (Kind::Gitlab, 0) => "Connect GitLab",
             (Kind::Gitlab, _) => "GitLab connection",
             (Kind::Jira, 0) => "Connect Jira",
@@ -899,6 +906,7 @@ impl App {
             Kind::Task | Kind::Action => "What needs doing?",
             Kind::Event => "What is happening?",
             Kind::Work => "What are they working on?",
+            Kind::Feature => "Name of the feature",
             Kind::Note => "What did you talk about?",
             Kind::Leave => "Note, optional",
             Kind::Member => "Name",
@@ -1010,18 +1018,74 @@ impl App {
                 ));
             }
             Kind::Work => {
+                let mut options = vec![ProjectChoice(None, "No feature".into())];
+                options.extend(
+                    self.features
+                        .iter()
+                        .filter(|f| !f.archived || Some(f.id) == editor.feature)
+                        .map(|f| ProjectChoice(Some(f.id), f.name.clone())),
+                );
+                let selected = options.iter().find(|o| o.0 == editor.feature).cloned();
+                let known = ticket_id(&editor.ticket).and_then(|id| self.ticket(&id));
+                let status: El<'_> = match known {
+                    Some(ticket) => text(format!("{}, from Jira", ticket.status))
+                        .size(14)
+                        .into(),
+                    None => Row::with_children(Status::ALL.map(|s| {
+                        button(text(s.to_string()).size(13))
+                            .padding([6, 9])
+                            .style(style::choice(editor.status == s))
+                            .on_press(Message::Status(s))
+                            .into()
+                    }))
+                    .spacing(2)
+                    .into(),
+                };
                 fields = fields
-                    .push(field(
-                        "Status",
-                        Row::with_children(Status::ALL.map(|s| {
-                            button(text(s.to_string()).size(13))
-                                .padding([6, 9])
-                                .style(style::choice(editor.status == s))
-                                .on_press(Message::Status(s))
-                                .into()
-                        }))
-                        .spacing(2),
+                    .push(
+                        row![
+                            container(field(
+                                "Ticket, optional",
+                                text_input("AB-101", &editor.ticket)
+                                    .on_input(Message::Ticket)
+                                    .on_submit(Message::Save)
+                                    .size(14)
+                                    .padding([8, 12])
+                                    .style(style::input),
+                            ))
+                            .width(Fill),
+                            container(field(
+                                "Feature",
+                                pick_list(options, selected, |c| Message::Feature(c.0))
+                                    .width(Fill)
+                                    .text_size(14)
+                                    .padding([8, 12])
+                                    .style(style::select)
+                                    .menu_style(style::select_menu),
+                            ))
+                            .width(Fill),
+                        ]
+                        .spacing(12),
+                    )
+                    .push(note(
+                        "A ticket brings its status from Jira and its merge requests from GitLab. \
+                         Leave the title empty to use the ticket's.",
                     ))
+                    .push(field("Dates, choose one and then pick its day", {
+                        let day = |label, day: Option<NaiveDate>, begins| {
+                            let day = day.map_or("not set".into(), |d| day_text(d, self.today));
+                            button(text(format!("{label} {day}")).size(13))
+                                .padding([6, 12])
+                                .style(style::choice(editor.picks_last == begins))
+                                .on_press(Message::PickLast(begins))
+                        };
+                        row![
+                            day("Begins", editor.begins, true),
+                            day("Due", Some(editor.date), false),
+                        ]
+                        .spacing(2)
+                    }))
+                    .push(field("Status", status))
                     .push(field(
                         "Blocked by, leave empty if nothing is in the way",
                         text_input("Waiting for API access", &editor.blocker)
@@ -1030,6 +1094,10 @@ impl App {
                             .size(14)
                             .padding([8, 12])
                             .style(style::input),
+                    ))
+                    .push(field(
+                        "Waits for other work or features, optional",
+                        self.wait_picker(editor),
                     ));
             }
             Kind::Action => {
@@ -1045,6 +1113,54 @@ impl App {
                 ));
             }
             Kind::Note => {}
+            Kind::Feature => {
+                let stages = Row::with_children([0, 1, 2].map(|at| {
+                    let day = editor.dates[at];
+                    let day = day.map_or("Not set".into(), |day| day_text(day, self.today));
+                    field(
+                        STAGES[at],
+                        button(text(day).size(13))
+                            .padding([6, 12])
+                            .style(style::choice(editor.stage == at))
+                            .on_press(Message::PickStage(at)),
+                    )
+                }));
+                fields = fields
+                    .push(stages.spacing(18))
+                    .push(note("Choose one of these, then pick when it is expected."))
+                    .push(line(
+                        "Epic in Jira, optional",
+                        "AB-100",
+                        &editor.ticket,
+                        Message::Ticket,
+                    ))
+                    .push(note(
+                        "The epic's tickets are added as work for whoever has them in Jira.",
+                    ))
+                    .push(line(
+                        "Design link, optional",
+                        "https://",
+                        &editor.design,
+                        Message::Design,
+                    ))
+                    .push(line(
+                        "Document link, optional",
+                        "https://",
+                        &editor.document,
+                        Message::Document,
+                    ))
+                    .push(field(
+                        "Notes",
+                        column![
+                            format_bar(),
+                            rich_editor(&editor.note, "Requirement, planning, designs")
+                                .size(14)
+                                .padding([8, 12])
+                                .height(240),
+                        ]
+                        .spacing(6),
+                    ));
+            }
             Kind::Leave => {
                 let end = |label, day, last| {
                     let day = day_text(day, self.today);
@@ -1191,7 +1307,7 @@ impl App {
         }
 
         let mut actions = row![].spacing(8).align_y(Center);
-        if editor.id != 0 && editor.kind != Kind::Member {
+        if editor.id != 0 && !matches!(editor.kind, Kind::Member | Kind::Feature) {
             let label = match editor.kind {
                 Kind::Task => "Delete task",
                 Kind::Event => "Delete event",
@@ -1199,7 +1315,7 @@ impl App {
                 Kind::Action => "Delete item",
                 Kind::Note => "Delete note",
                 Kind::Leave => "Delete leave",
-                Kind::Member => "",
+                Kind::Member | Kind::Feature => "",
                 Kind::Gitlab | Kind::Jira => "Disconnect",
             };
             actions = actions.push(
@@ -1217,6 +1333,7 @@ impl App {
             (Kind::Note, 0) => "Save note",
             (Kind::Leave, 0) => "Save leave",
             (Kind::Member, 0) => "Add to team",
+            (Kind::Feature, 0) => "Add feature",
             (Kind::Gitlab | Kind::Jira, 0) => "Connect",
             _ => "Save changes",
         };
@@ -1241,7 +1358,7 @@ impl App {
             );
 
         // A task has the most to fill in, more than a small window is high.
-        let fields: El<'_> = if editor.kind == Kind::Task {
+        let fields: El<'_> = if matches!(editor.kind, Kind::Task | Kind::Work | Kind::Feature) {
             container(scrolls(container(fields).padding(Padding::ZERO.right(14))))
                 .width(Fill)
                 .max_height(470)
@@ -1274,6 +1391,46 @@ impl App {
         )
     }
 
+    /// What some work waits for, and a list to add more from.
+    fn wait_picker<'a>(&'a self, editor: &'a Editor) -> El<'a> {
+        let mut list = column![].spacing(4);
+        for &wait in &editor.waits {
+            list = list.push(
+                row![
+                    text(self.wait_name(wait)).size(14).width(Fill),
+                    button(text("Remove").size(12))
+                        .padding([3, 6])
+                        .style(style::quiet)
+                        .on_press(Message::RemoveWait(wait)),
+                ]
+                .spacing(10)
+                .align_y(Center),
+            );
+        }
+        let work = self.work.iter().map(|w| Wait::Work(w.id));
+        let features = self
+            .features
+            .iter()
+            .filter(|f| Some(f.id) != editor.feature);
+        let options: Vec<_> = work
+            .chain(features.map(|f| Wait::Feature(f.id)))
+            .filter(|w| !editor.waits.contains(w) && !self.is_over(*w))
+            // Two that wait for each other would never begin.
+            .filter(|w| editor.id == 0 || !self.leads_to(*w, editor.id))
+            .map(|w| WaitChoice(w, self.wait_name(w)))
+            .collect();
+        list.push(
+            pick_list(options, None::<WaitChoice>, |c| Message::AddWait(c.0))
+                .placeholder("Nothing to wait for, or choose here")
+                .width(Fill)
+                .text_size(14)
+                .padding([8, 12])
+                .style(style::select)
+                .menu_style(style::select_menu),
+        )
+        .into()
+    }
+
     fn date_picker<'a>(&'a self, editor: &'a Editor) -> El<'a> {
         let weeks = month_weeks(editor.month);
         let names = Row::with_children(weeks[0].map(|day| {
@@ -1291,10 +1448,11 @@ impl App {
                     .width(34)
                     .padding([6, 0])
                     .style(style::picker_day(
-                        if editor.kind == Kind::Leave {
-                            (editor.date..=editor.last).contains(&day)
-                        } else {
-                            day == editor.date
+                        match editor.kind {
+                            Kind::Leave => (editor.date..=editor.last).contains(&day),
+                            Kind::Feature => editor.dates[editor.stage] == Some(day),
+                            Kind::Work if editor.picks_last => editor.begins == Some(day),
+                            _ => day == editor.date,
                         },
                         day == self.today,
                         day.month() != editor.month.month(),
@@ -1311,13 +1469,32 @@ impl App {
         };
         let chosen = editor.date.format("%A, %-d %B %Y");
         let chosen = match editor.kind {
+            Kind::Work if editor.picks_last => match editor.begins {
+                Some(day) => format!("Begins {}", day.format("%A, %-d %B %Y")),
+                None => "No day to begin yet".into(),
+            },
             Kind::Work | Kind::Action => format!("Due {chosen}"),
             Kind::Leave if editor.last != editor.date => {
                 let days = (editor.last - editor.date).num_days() + 1;
                 format!("{days} days, weekends included")
             }
+            Kind::Feature => match editor.dates[editor.stage] {
+                Some(day) => format!("{} on {}", STAGES[editor.stage], day.format("%a %-d %b %Y")),
+                None => format!("No {} date yet", STAGES[editor.stage]),
+            },
             _ => chosen.to_string(),
         };
+        let clears = match editor.kind {
+            Kind::Feature => editor.dates[editor.stage].is_some(),
+            Kind::Work => editor.picks_last && editor.begins.is_some(),
+            _ => false,
+        };
+        let clear = clears.then(|| {
+            button(text("Clear this date").size(13))
+                .padding([6, 9])
+                .style(style::quiet)
+                .on_press(Message::ClearStage)
+        });
         let away = (editor.kind == Kind::Work)
             .then(|| self.away_label(editor.member, editor.date))
             .flatten();
@@ -1339,8 +1516,13 @@ impl App {
                 quick("Next week", week_start(self.today) + Days::new(7)),
             ],
         ]
+        .push(clear)
         .push(
-            (!matches!(editor.kind, Kind::Event | Kind::Note | Kind::Leave)).then(|| {
+            (!matches!(
+                editor.kind,
+                Kind::Event | Kind::Note | Kind::Leave | Kind::Feature
+            ))
+            .then(|| {
                 row![
                     text("Time").size(13).color(style::c().muted),
                     text_input("Optional, like 17:30", &editor.start)
@@ -1377,6 +1559,33 @@ impl fmt::Display for ProjectChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.1)
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct WaitChoice(Wait, String);
+
+impl fmt::Display for WaitChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+/// A labelled line to type in.
+fn line<'a>(
+    label: &'a str,
+    hint: &'a str,
+    value: &'a str,
+    message: fn(String) -> Message,
+) -> El<'a> {
+    field(
+        label,
+        text_input(hint, value)
+            .on_input(message)
+            .on_submit(Message::Save)
+            .size(14)
+            .padding([8, 12])
+            .style(style::input),
+    )
 }
 
 fn note(message: &str) -> El<'_> {

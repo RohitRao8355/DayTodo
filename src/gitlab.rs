@@ -127,8 +127,27 @@ pub struct Review {
     pub unresolved: usize,
 }
 
+/// A merge request that belongs to a ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Linked {
+    /// Its `member` is not looked up and stays 0.
+    pub review: Review,
+    /// As GitLab calls it: "opened", "merged", "closed" or "locked".
+    pub state: String,
+    /// What an open one still needs before it can be merged.
+    pub pending: String,
+}
+
+impl Linked {
+    pub fn is_open(&self) -> bool {
+        self.state == "opened"
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Fetched {
+    /// Merge requests by ticket, or why they could not be read.
+    pub tickets: HashMap<String, Result<Vec<Linked>, String>>,
     /// Those that need the user's review, oldest first.
     pub reviews: Vec<Review>,
     /// Those the user has reviewed and the developer has to act on.
@@ -139,7 +158,7 @@ pub struct Fetched {
     pub accounts: HashMap<i64, Result<String, String>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct User {
     id: i64,
     username: String,
@@ -147,7 +166,7 @@ struct User {
     name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct MergeRequest {
     iid: i64,
     project_id: i64,
@@ -157,10 +176,17 @@ struct MergeRequest {
     created_at: String,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    state: String,
+    description: Option<String>,
+    #[serde(default)]
+    source_branch: String,
+    #[serde(default)]
+    has_conflicts: bool,
     references: Option<References>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct References {
     full: String,
 }
@@ -170,6 +196,20 @@ struct Reviewer {
     user: User,
     state: String,
     created_at: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct Approvals {
+    /// Missing where approvals are never required.
+    #[serde(default)]
+    approvals_left: usize,
+    #[serde(default)]
+    approved_by: Vec<Approver>,
+}
+
+#[derive(Deserialize)]
+struct Approver {
+    user: User,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +235,7 @@ struct Comment {
     resolved: bool,
 }
 
+#[derive(Clone)]
 enum Failure {
     /// The server answered with this status.
     Status(u16),
@@ -350,6 +391,96 @@ impl Client<'_> {
         Ok(all)
     }
 
+    /// The latest merge requests by these people, whatever their state.
+    fn recent(&self, authors: &[String]) -> Result<Vec<MergeRequest>, Failure> {
+        let mut all = Vec::new();
+        for author in authors {
+            // shortcut: 100 each, add pages if older branches must be found.
+            all.extend(self.get::<Vec<MergeRequest>>(
+                "merge_requests",
+                &[
+                    ("scope", "all"),
+                    ("author_username", author),
+                    ("order_by", "updated_at"),
+                    ("per_page", "100"),
+                ],
+            )?);
+        }
+        Ok(all)
+    }
+
+    /// What is still in the way of merging.
+    fn pending(&self, mr: &MergeRequest) -> Result<String, Failure> {
+        let path = mr.path();
+        let reviewers: Option<Vec<Reviewer>> =
+            allowed(self.get(&format!("{path}/reviewers"), &[]))?;
+        let approvals: Option<Approvals> = allowed(self.get(&format!("{path}/approvals"), &[]))?;
+        Ok(pending_text(
+            mr.has_conflicts,
+            reviewers.as_deref(),
+            &approvals.unwrap_or_default(),
+        ))
+    }
+
+    /// Those that name the ticket, those its page links to, and those of
+    /// `recent` with a branch named after it.
+    fn linked(
+        &self,
+        ticket: &str,
+        links: &[String],
+        recent: &[MergeRequest],
+    ) -> Result<Vec<Linked>, Failure> {
+        // shortcut: the latest 100 per ticket, add pages if one ever has more.
+        let mut found: Vec<MergeRequest> = self.get(
+            "merge_requests",
+            &[
+                ("scope", "all"),
+                ("search", ticket),
+                ("in", "title,description"),
+                ("per_page", "100"),
+            ],
+        )?;
+        // The search for AB-1 also finds AB-12.
+        found.retain(|mr| {
+            mentions(&mr.title, ticket)
+                || mr.description.as_ref().is_some_and(|d| mentions(d, ticket))
+        });
+        for mr in recent.iter().filter(|m| mentions(&m.source_branch, ticket)) {
+            if !found.iter().any(|f| f.web_url == mr.web_url) {
+                found.push(mr.clone());
+            }
+        }
+        for path in links
+            .iter()
+            .filter_map(|l| linked_path(&self.config.url, l))
+        {
+            if let Some(mr) = allowed(self.get::<MergeRequest>(&path, &[]))?
+                && !found.iter().any(|f| f.web_url == mr.web_url)
+            {
+                found.push(mr);
+            }
+        }
+        let mut all = Vec::new();
+        for mr in found {
+            let state = mr.state.clone();
+            let since = mr.created_at.clone();
+            let open = state == "opened";
+            let pending = if open {
+                self.pending(&mr)?
+            } else {
+                String::new()
+            };
+            let review = self.review(mr, 0, None, &since, open)?;
+            all.push(Linked {
+                review,
+                state,
+                pending,
+            });
+        }
+        all.sort_by_key(|l| (!l.is_open(), l.review.opened));
+        Ok(all)
+    }
+
     fn review(
         &self,
         mr: MergeRequest,
@@ -493,6 +624,134 @@ pub fn fetch(config: &Config, members: &[Member], scope: Scope) -> Result<Fetche
     Ok(fetched)
 }
 
+/// Blocking. The merge requests of each ticket, given with the links on its
+/// page. Branches are only looked at for these GitLab usernames.
+pub fn linked(
+    config: &Config,
+    tickets: &[(String, Vec<String>)],
+    authors: &[String],
+) -> HashMap<String, Result<Vec<Linked>, String>> {
+    let client = Client {
+        agent: agent(),
+        config,
+    };
+    if tickets.is_empty() {
+        return HashMap::new();
+    }
+    let recent = client.recent(authors);
+    each(
+        tickets,
+        |(ticket, _)| ticket.clone(),
+        |(ticket, links)| match &recent {
+            Ok(recent) => client.linked(ticket, links, recent).map_err(String::from),
+            Err(failure) => Err(failure.clone().into()),
+        },
+    )
+}
+
+/// Asks about each item. One bad answer does not stop the rest, but after two
+/// in a row the server is taken to be down and they would only fail as slowly.
+pub fn each<I, T>(
+    items: &[I],
+    name: impl Fn(&I) -> String,
+    ask: impl Fn(&I) -> Result<T, String>,
+) -> HashMap<String, Result<T, String>> {
+    let mut all = HashMap::new();
+    let mut failures = 0;
+    let mut last = String::new();
+    for item in items {
+        let answer = if failures < 2 {
+            ask(item)
+        } else {
+            Err(last.clone())
+        };
+        match &answer {
+            Ok(_) => failures = 0,
+            Err(error) => {
+                failures += 1;
+                last.clone_from(error);
+            }
+        }
+        all.insert(name(item), answer);
+    }
+    all
+}
+
+fn pending_text(conflicts: bool, reviewers: Option<&[Reviewer]>, approvals: &Approvals) -> String {
+    let name = |user: &User| match &*user.name {
+        "" => user.username.clone(),
+        name => name.to_owned(),
+    };
+    let approved: Vec<String> = approvals
+        .approved_by
+        .iter()
+        .map(|a| name(&a.user))
+        .collect();
+    let mut changes = Vec::new();
+    let mut commented = Vec::new();
+    let mut waiting = Vec::new();
+    for reviewer in reviewers.unwrap_or_default() {
+        let who = name(&reviewer.user);
+        if approved.contains(&who) {
+            continue;
+        }
+        match &*reviewer.state {
+            "requested_changes" => changes.push(who),
+            "reviewed" => commented.push(who),
+            "approved" => {}
+            _ => waiting.push(who),
+        }
+    }
+    let mut parts = Vec::new();
+    if conflicts {
+        parts.push("Has conflicts".to_owned());
+    }
+    for (label, names) in [
+        ("Changes requested by", changes),
+        ("Reviewed but not approved by", commented),
+        ("Waiting for", waiting),
+        ("Approved by", approved),
+    ] {
+        if !names.is_empty() {
+            parts.push(format!("{label} {}", names.join(", ")));
+        }
+    }
+    if reviewers.is_some_and(<[_]>::is_empty) && approvals.approved_by.is_empty() {
+        parts.push("No reviewer yet".into());
+    }
+    match approvals.approvals_left {
+        0 => {}
+        1 => parts.push("Needs 1 more approval".into()),
+        n => parts.push(format!("Needs {n} more approvals")),
+    }
+    parts.join(". ")
+}
+
+/// Whether the text has this ticket, and not only a longer one like it.
+fn mentions(text: &str, ticket: &str) -> bool {
+    let text = text.to_ascii_uppercase();
+    text.match_indices(ticket).any(|(at, _)| {
+        !text[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
+            && !text[at + ticket.len()..].starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
+/// Where to ask about a merge request, if the link is to one on this server.
+fn linked_path(server: &str, link: &str) -> Option<String> {
+    let rest = link.strip_prefix(server)?.strip_prefix('/')?;
+    let (project, number) = rest.split_once("/merge_requests/")?;
+    let project = project.strip_suffix("/-").unwrap_or(project);
+    let number: String = number.chars().take_while(char::is_ascii_digit).collect();
+    let valid = !number.is_empty()
+        && project
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
+    valid.then(|| {
+        let project = project.replace('/', "%2F");
+        format!("projects/{project}/merge_requests/{number}")
+    })
+}
+
 fn local_time(timestamp: &str) -> DateTime<Local> {
     DateTime::parse_from_rfc3339(timestamp)
         .map_or_else(|_| Local::now(), |t| t.with_timezone(&Local))
@@ -632,6 +891,82 @@ pub mod tests {
             _ => return (404, "{}".into()),
         };
         (200, body)
+    }
+
+    #[test]
+    fn a_ticket_finds_its_merge_requests_and_those_linked_to_it() {
+        let mr = |iid: i64, title: &str, state: &str| {
+            format!(
+                r#"{{"iid":{iid},"project_id":7,"title":"{title}","state":"{state}",
+                "description":null,"web_url":"https://x/web/app/-/merge_requests/{iid}",
+                "author":{{"id":10,"username":"x"}},"created_at":"2026-12-10T12:00:00Z"}}"#
+            )
+        };
+        let (url, seen) = server(move |path| {
+            let body = match path {
+                p if p.contains("search=AB-1&") => format!(
+                    "[{},{},{}]",
+                    mr(1, "AB-1 Login", "merged"),
+                    mr(2, "Fix login (ab-1)", "opened"),
+                    mr(3, "AB-12 Cart", "opened")
+                ),
+                p if p.ends_with("/projects/web%2Fapp/merge_requests/4") => {
+                    mr(4, "Only linked", "opened")
+                }
+                p if p.contains("search=AB-9&") => return (500, "{}".into()),
+                p if p.contains("search=AB-10&") => "[]".into(),
+                p if p.contains("author_username=maya&") => format!(
+                    "[{}]",
+                    mr(6, "Tidy up", "opened").replace(
+                        "\"description\"",
+                        "\"has_conflicts\":true,\"source_branch\":\"feature/ab-10-tidy\",\"description\""
+                    )
+                ),
+                p if p.ends_with("/6/reviewers") => r#"[
+                    {"user":{"id":1,"username":"asha","name":"Asha K"},"state":"requested_changes"},
+                    {"user":{"id":2,"username":"dev"},"state":"unreviewed"},
+                    {"user":{"id":3,"username":"lee"},"state":"unreviewed"}]"#
+                    .into(),
+                p if p.ends_with("/6/approvals") => {
+                    r#"{"approvals_left":1,"approved_by":[{"user":{"id":3,"username":"lee"}}]}"#
+                        .into()
+                }
+                _ => return (404, "{}".into()),
+            };
+            (200, body)
+        });
+        let links = vec![
+            format!("{url}/web/app/-/merge_requests/4#note_1"),
+            "https://elsewhere.example.com/web/app/-/merge_requests/5".into(),
+        ];
+        let tickets = [
+            ("AB-1".to_owned(), links),
+            ("AB-9".to_owned(), Vec::new()),
+            ("AB-10".to_owned(), Vec::new()),
+        ];
+        let found = linked(&config(url, "secret"), &tickets, &["maya".into()]);
+        let titles: Vec<_> = found["AB-1"]
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|l| (&*l.review.title, l.is_open()))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("Fix login (ab-1)", true),
+                ("Only linked", true),
+                ("AB-1 Login", false)
+            ]
+        );
+        assert!(found["AB-9"].is_err());
+        // Only its branch names the ticket, and AB-9 failing did not stop it.
+        assert_eq!(
+            found["AB-10"].as_ref().unwrap()[0].pending,
+            "Has conflicts. Changes requested by Asha K. Waiting for dev. \
+             Approved by lee. Needs 1 more approval"
+        );
+        assert!(!seen.lock().unwrap().iter().any(|r| r.contains("/5")));
     }
 
     fn member(id: i64, name: &str, contact: &str) -> Member {

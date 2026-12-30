@@ -71,7 +71,7 @@ impl App {
         for w in &self.work {
             let about = member(w.member);
             let blocker = w.blocker.as_ref().map_or("", |b| b.0.as_str());
-            if matches(&[&w.title, about, blocker]) {
+            if matches(&[&w.title, about, blocker, &w.ticket]) {
                 hits.push(Hit {
                     kind: Kind::Work,
                     id: w.id,
@@ -79,6 +79,22 @@ impl App {
                     about,
                     date: w.due,
                     done: w.status == Status::Done,
+                });
+            }
+        }
+        for f in &self.features {
+            if matches(&[&f.name, &f.notes, &f.epic]) {
+                let day = f
+                    .next()
+                    .map(|n| n.1)
+                    .or(f.dates.into_iter().flatten().last());
+                hits.push(Hit {
+                    kind: Kind::Feature,
+                    id: f.id,
+                    title: &f.name,
+                    about: if f.archived { "Archived" } else { "" },
+                    date: day.unwrap_or(self.today),
+                    done: f.archived,
                 });
             }
         }
@@ -127,7 +143,7 @@ impl App {
         }
         let summary = match count {
             _ if query.trim().is_empty() => {
-                "Looks through tasks, events, work, 1:1 items and notes.".to_owned()
+                "Looks through tasks, events, work, features, 1:1 items and notes.".to_owned()
             }
             0 => "Nothing found.".to_owned(),
             1..=MOST => "Up and down to choose, Enter to open.".to_owned(),
@@ -174,6 +190,7 @@ impl App {
         let (label, color) = match hit.kind {
             Kind::Event => ("Event", style::c().event),
             Kind::Work => ("Work", style::c().work),
+            Kind::Feature => ("Feature", style::c().work),
             Kind::Action => ("1:1 item", style::c().action),
             Kind::Note => ("1:1 note", style::c().ageing),
             _ => ("Task", style::c().muted),

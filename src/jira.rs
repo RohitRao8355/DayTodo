@@ -2,7 +2,7 @@
 //! Only ever sends GET requests.
 
 use crate::gitlab;
-use crate::model::Member;
+use crate::model::{Member, Status};
 use chrono::{DateTime, NaiveDate};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,34 @@ pub struct Fetched {
     pub issues: Vec<Issue>,
     /// Name in Jira by member, or why none was found.
     pub accounts: HashMap<i64, Result<String, String>>,
+    /// By ID, or why it could not be read.
+    pub tickets: HashMap<String, Result<Ticket, String>>,
+}
+
+/// One ticket, asked for by its ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ticket {
+    pub title: String,
+    /// The name of the status in Jira.
+    pub status: String,
+    /// The closest of our own.
+    pub progress: Status,
+    /// Addresses of merge requests linked to it.
+    pub links: Vec<String>,
+}
+
+/// A ticket in an epic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Child {
+    pub key: String,
+    pub title: String,
+    pub progress: Status,
+    /// `None` when nobody on the team has it.
+    pub member: Option<i64>,
+    /// Their name in Jira, empty when nobody has it.
+    pub assignee: String,
+    pub due: Option<NaiveDate>,
+    pub finished: Option<NaiveDate>,
 }
 
 /// Finished sprints to offer next to the active ones.
@@ -164,6 +192,8 @@ struct Found {
 
 #[derive(Deserialize)]
 struct Raw {
+    #[serde(default)]
+    id: String,
     key: String,
     /// Custom fields have a different name on every server.
     fields: HashMap<String, Value>,
@@ -176,9 +206,27 @@ struct Client<'a> {
 
 impl Client<'_> {
     fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T, String> {
+        self.find(path, query)?
+            .ok_or_else(|| "No Jira was found at this address.".into())
+    }
+
+    /// `Ok(None)` when there is nothing there.
+    fn find<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Option<T>, String> {
+        self.ask(&format!("/rest/api/2/{path}"), query)
+    }
+
+    fn ask<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Option<T>, String> {
         let mut request = self
             .agent
-            .get(format!("{}/rest/api/2/{path}", self.config.url))
+            .get(format!("{}{path}", self.config.url))
             .header("Authorization", format!("Bearer {}", self.config.token));
         for (key, value) in query {
             request = request.query(*key, *value);
@@ -190,6 +238,7 @@ impl Client<'_> {
             200 => response
                 .body_mut()
                 .read_json()
+                .map(Some)
                 .map_err(|_| "The answer did not look like Jira. Check the address.".to_owned()),
             401 => Err("Jira did not accept the access token. It may be wrong or expired.".into()),
             403 => {
@@ -198,7 +247,7 @@ impl Client<'_> {
             300..=399 => Err(
                 "Jira redirected the request. Check the address, including http or https.".into(),
             ),
-            404 => Err("No Jira was found at this address.".into()),
+            404 => Ok(None),
             code => Err(format!("Jira answered with error {code}.")),
         }
     }
@@ -224,6 +273,115 @@ impl Client<'_> {
                 "Jira could not match {name}. Enter the email they use in Jira, or their full name."
             )),
         })
+    }
+
+    /// Outer errors are the server's; the inner one says it was not found.
+    fn ticket(&self, id: &str) -> Result<Result<Ticket, String>, String> {
+        let path = format!("issue/{id}");
+        let Some(raw) = self.find::<Raw>(&path, &[("fields", "summary,status")])? else {
+            return Ok(Err(format!("Jira has no {id} that you can see.")));
+        };
+        // Jira refuses this when links are switched off, so do without.
+        let links: Vec<Value> = self
+            .find(&format!("{path}/remotelink"), &[])
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut links: Vec<String> = links
+            .iter()
+            .filter_map(|link| link["object"]["url"].as_str())
+            .map(str::to_owned)
+            .collect();
+        links.extend(self.developed(&raw.id));
+        links.retain(|url| url.contains("/merge_requests/"));
+        links.sort();
+        links.dedup();
+        let status = raw.fields.get("status").unwrap_or(&Value::Null);
+        let name = status["name"].as_str().unwrap_or_default();
+        Ok(Ok(Ticket {
+            title: raw
+                .fields
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            status: name.to_owned(),
+            progress: progress(name, status["statusCategory"]["key"].as_str()),
+            links,
+        }))
+    }
+
+    /// The merge requests in its Development panel. Jira has no documented way
+    /// to ask for them, so any failure counts as none.
+    fn developed(&self, issue: &str) -> Vec<String> {
+        const PANEL: &str = "/rest/dev-status/1.0/issue";
+        let ask = |path: &str, query: &[(&str, &str)]| -> Value {
+            let answer = self.ask(&format!("{PANEL}/{path}"), query);
+            answer.ok().flatten().unwrap_or_default()
+        };
+        let summary = ask("summary", &[("issueId", issue)]);
+        let kinds = &summary["summary"]["pullrequest"]["byInstanceType"];
+        let mut links = Vec::new();
+        for kind in kinds.as_object().into_iter().flat_map(|k| k.keys()) {
+            let query = [
+                ("issueId", issue),
+                ("applicationType", kind),
+                ("dataType", "pullrequest"),
+            ];
+            let found = ask("detail", &query);
+            for detail in found["detail"].as_array().into_iter().flatten() {
+                let requests = detail["pullRequests"].as_array().into_iter().flatten();
+                links.extend(requests.filter_map(|r| r["url"].as_str().map(str::to_owned)));
+            }
+        }
+        links
+    }
+
+    /// Outer errors are the server's; the inner one says it was not found.
+    fn epic(&self, id: &str, members: &[Member]) -> Result<Result<Vec<Child>, String>, String> {
+        let issue: Option<Raw> = self.find(&format!("issue/{id}"), &[("fields", "summary")])?;
+        if issue.is_none() {
+            return Ok(Err(format!("Jira has no {id} that you can see.")));
+        }
+        let mut owners: HashMap<String, i64> = HashMap::new();
+        for member in members {
+            if let Ok(user) = self.account(member)? {
+                owners.insert(user.name, member.id);
+            }
+        }
+        let fields: Vec<Field> = self.get("field", &[])?;
+        let link = fields.iter().find(|f| {
+            let custom = f.schema.as_ref().and_then(|s| s.custom.as_deref());
+            custom == Some("com.pyxis.greenhopper.jira:gh-epic-link")
+        });
+        let link = link.and_then(|f| f.id.strip_prefix("customfield_"));
+        let jql = match link {
+            Some(link) => format!("cf[{link}] = {id} OR parent = {id} ORDER BY key"),
+            None => format!("parent = {id} ORDER BY key"),
+        };
+        let wanted = "summary,status,assignee,duedate,resolutiondate,updated";
+        let children = self.search(&jql, wanted)?.into_iter().map(|raw| {
+            let field = |name: &str| raw.fields.get(name).unwrap_or(&Value::Null);
+            let status = field("status");
+            let who = field("assignee");
+            let progress = progress(
+                status["name"].as_str().unwrap_or_default(),
+                status["statusCategory"]["key"].as_str(),
+            );
+            let day = |name: &str| field(name).as_str().and_then(date);
+            Child {
+                title: field("summary").as_str().unwrap_or_default().to_owned(),
+                member: who["name"].as_str().and_then(|n| owners.get(n)).copied(),
+                assignee: who["displayName"].as_str().unwrap_or_default().to_owned(),
+                due: field("duedate").as_str().and_then(|d| d.parse().ok()),
+                finished: (progress == Status::Done)
+                    .then(|| day("resolutiondate").or_else(|| day("updated")))
+                    .flatten(),
+                progress,
+                key: raw.key,
+            }
+        });
+        Ok(Ok(children.collect()))
     }
 
     fn users(&self, search: &str) -> Result<Vec<User>, String> {
@@ -334,6 +492,40 @@ pub fn fetch(config: &Config, members: &[Member]) -> Result<Fetched, String> {
         });
     }
     Ok(fetched)
+}
+
+/// Blocking. Reads each ticket by its ID.
+pub fn tickets(config: &Config, ids: &[String]) -> HashMap<String, Result<Ticket, String>> {
+    let client = Client {
+        agent: gitlab::agent(),
+        config,
+    };
+    // A ticket that is not there is an answer too, not a failure.
+    gitlab::each(ids, String::clone, |id| client.ticket(id))
+        .into_iter()
+        .map(|(id, answer)| (id, answer.and_then(|found| found)))
+        .collect()
+}
+
+/// Blocking. The tickets of an epic, matched to the team by assignee.
+pub fn epic(config: &Config, id: &str, members: &[Member]) -> Result<Vec<Child>, String> {
+    let client = Client {
+        agent: gitlab::agent(),
+        config,
+    };
+    client.epic(id, members)?
+}
+
+/// Every company names its statuses, but Jira sorts them into three groups.
+fn progress(name: &str, group: Option<&str>) -> Status {
+    let name = name.to_lowercase();
+    match group {
+        Some("done") => Status::Done,
+        Some("new") => Status::NotStarted,
+        _ if name.contains("review") => Status::InReview,
+        _ if name.contains("test") || name.split_whitespace().any(|w| w == "qa") => Status::Testing,
+        _ => Status::InProgress,
+    }
 }
 
 fn quoted(name: &str) -> String {
@@ -511,6 +703,81 @@ pub mod tests {
             seen.lock().unwrap().len(),
             1,
             "the redirect is not followed"
+        );
+    }
+
+    #[test]
+    fn tickets_are_read_by_id_with_their_links() {
+        let (url, _) = server(|path| {
+            let body = match path {
+                p if p.contains("/issue/AB-1?") => {
+                    r#"{"id":"501","key":"AB-1","fields":{"summary":"Login","status":
+                    {"name":"Code Review","statusCategory":{"key":"indeterminate"}}}}"#
+                }
+                p if p.ends_with("/issue/AB-1/remotelink") => {
+                    r#"[{"object":{"url":"https://git/a/b/-/merge_requests/4"}},
+                    {"object":{"url":"https://wiki/page"}}]"#
+                }
+                "/rest/dev-status/1.0/issue/summary?issueId=501" => {
+                    r#"{"summary":{"pullrequest":{"byInstanceType":{"GitLab":{"count":2}}}}}"#
+                }
+                p if p.contains("/issue/detail?issueId=501&applicationType=GitLab&") => {
+                    r#"{"detail":[{"pullRequests":[{"url":"https://git/a/b/-/merge_requests/4"},
+                    {"url":"https://git/a/b/-/merge_requests/5"}]}]}"#
+                }
+                _ => return (404, "{}".into()),
+            };
+            (200, body.into())
+        });
+        let found = tickets(&config(url, "secret"), &["AB-0".into(), "AB-1".into()]);
+        assert!(found["AB-0"].as_ref().unwrap_err().contains("no AB-0"));
+        let ticket = found["AB-1"].as_ref().unwrap();
+        assert_eq!(
+            (&*ticket.title, &*ticket.status, ticket.progress),
+            ("Login", "Code Review", Status::InReview)
+        );
+        assert_eq!(
+            ticket.links,
+            [
+                "https://git/a/b/-/merge_requests/4",
+                "https://git/a/b/-/merge_requests/5"
+            ]
+        );
+        assert_eq!(progress("Closed", Some("done")), Status::Done);
+        assert_eq!(progress("Ready for QA", None), Status::Testing);
+    }
+
+    #[test]
+    fn an_epic_lists_its_tickets_with_the_team_members_who_have_them() {
+        let (url, seen) = server(|path| {
+            let body = match path {
+                p if p.contains("/issue/AB-9?") => r#"{"key":"AB-9","fields":{}}"#.into(),
+                "/rest/api/2/field" => r#"[{"id":"customfield_7","name":"Epic Link",
+                    "schema":{"custom":"com.pyxis.greenhopper.jira:gh-epic-link"}}]"#
+                    .into(),
+                p if p.contains("/2/search?") => r#"{"total":2,"issues":[
+                    {"key":"AB-10","fields":{"summary":"Form","duedate":"2026-12-29",
+                    "assignee":{"name":"maya.l","displayName":"Maya Lee"},
+                    "status":{"name":"Closed","statusCategory":{"key":"done"}},
+                    "resolutiondate":"2026-12-10T12:00:00.000+0000"}},
+                    {"key":"AB-11","fields":{"summary":"Copy","duedate":null,"assignee":null,
+                    "status":{"name":"To Do","statusCategory":{"key":"new"}}}}]}"#
+                    .into(),
+                p => return sample(p),
+            };
+            (200, body)
+        });
+        let config = config(url, "secret");
+        let found = epic(&config, "AB-9", &[member(1, "Maya", "maya@example.com")]).unwrap();
+        assert_eq!((found[0].member, found[1].member), (Some(1), None));
+        assert_eq!(found[0].due.unwrap().to_string(), "2026-12-29");
+        assert_eq!(found[0].finished.unwrap().to_string(), "2026-12-10");
+        assert_eq!(found[1].progress, Status::NotStarted);
+        assert!(epic(&config, "AB-8", &[]).unwrap_err().contains("no AB-8"));
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|r| r.to_lowercase().contains("cf%5b7%5d")),
+            "{seen:?}"
         );
     }
 

@@ -1,6 +1,6 @@
 //! The Team view: everyone at a glance, and one developer's page.
 
-use crate::app::{App, Kind, Message, Only, REFRESH_MINUTES};
+use crate::app::{App, Kind, Message, Mode, Only, REFRESH_MINUTES};
 use crate::gitlab::Review;
 use crate::model::*;
 use crate::reminders::describe;
@@ -104,7 +104,7 @@ impl App {
     }
 
     fn team_summary(&self) -> El<'_> {
-        let blocked = self.work.iter().filter(|w| w.is_blocked()).count();
+        let blocked = self.work.iter().filter(|w| self.is_blocked(w)).count();
         let late = self.work.iter().filter(|w| w.is_late(self.today)).count();
         let mut parts = Vec::new();
         for (count, label) in [
@@ -183,7 +183,7 @@ impl App {
     /// A framed block with a coloured heading, so that merge requests, work and
     /// action items cannot be mistaken for one another. Clicking the heading
     /// folds it, for every developer; `key` is what that is remembered by.
-    fn section<'a>(
+    pub fn section<'a>(
         &self,
         key: &'static str,
         title: impl text::IntoFragment<'a>,
@@ -228,7 +228,7 @@ impl App {
     }
 
     /// How fresh the merge requests are, or a way to connect.
-    fn gitlab_status(&self) -> El<'_> {
+    pub fn gitlab_status(&self) -> El<'_> {
         let small = |label, message| {
             button(text(label).size(12))
                 .padding([4, 8])
@@ -274,7 +274,7 @@ impl App {
     }
 
     /// How fresh the sprints are, or a way to connect.
-    fn jira_status(&self) -> El<'_> {
+    pub fn jira_status(&self) -> El<'_> {
         let small = |label, message| {
             button(text(label).size(12))
                 .padding([4, 8])
@@ -617,7 +617,7 @@ impl App {
         container(scrolls(list)).max_height(TALLEST_REVIEWS).into()
     }
 
-    fn review_row<'a>(&'a self, review: &'a Review, roomy: bool) -> El<'a> {
+    pub fn review_row<'a>(&'a self, review: &'a Review, roomy: bool) -> El<'a> {
         let opened = review.opened.date_naive();
         let days = (self.today - opened).num_days().max(0);
         let color = match days {
@@ -748,10 +748,9 @@ impl App {
         // Any blocked work counts, not only the current piece.
         for work in &self.work {
             if work.member == member.id
-                && work.is_blocked()
-                && let Some((reason, since)) = &work.blocker
+                && let Some((reason, since)) = self.in_the_way(work)
             {
-                let blocked = format!("{}: {reason}", blocked_text(*since, self.today));
+                let blocked = blocked_line(&reason, since, self.today);
                 details = details.push(container(tag(blocked, style::c().late)).width(Fill));
             }
         }
@@ -1080,7 +1079,7 @@ impl App {
         container(page).padding(22).into()
     }
 
-    fn work_card<'a>(&'a self, work: &'a Work) -> El<'a> {
+    pub fn work_card<'a>(&'a self, work: &'a Work) -> El<'a> {
         let done = work.status == Status::Done;
         let color = if done {
             style::c().muted
@@ -1096,16 +1095,44 @@ impl App {
                     .color(style::c().muted),
             );
         }
-        let mut details = column![text(&work.title).size(15).color(color), dates].spacing(6);
+        // The feature's own page needs no reminder of which one it is.
+        let feature = self
+            .features
+            .iter()
+            .find(|f| Some(f.id) == work.feature && self.mode != Mode::Features);
+        dates = dates.push(feature.map(|f| text(&f.name).size(12).color(style::c().event)));
+        let ticket = self.ticket(&work.ticket);
+        let mut details = column![text(&work.title).size(15).color(color), dates.wrap()].spacing(6);
+        if !work.ticket.is_empty() {
+            let id = text(&work.ticket).size(12).font(style::BOLD);
+            let id: El<'_> = match &self.jira.config {
+                Some(jira) => button(id.color(style::c().event))
+                    .padding([3, 0])
+                    .style(style::quiet)
+                    .on_press(Message::OpenLink(format!(
+                        "{}/browse/{}",
+                        jira.url, work.ticket
+                    )))
+                    .into(),
+                None => id.color(style::c().muted).into(),
+            };
+            let error = self.jira.fetched.tickets.get(&work.ticket);
+            let error = error.and_then(|t| t.as_ref().err());
+            details = details.push(
+                row![id]
+                    .push(ticket.map(|t| tag(format!("{} in Jira", t.status), style::c().muted)))
+                    .push(error.map(|e| text(e).size(12).color(style::c().late)))
+                    .spacing(10)
+                    .align_y(Center),
+            );
+        }
         if !done {
             details = details.push(self.away_label(work.member, work.due));
         }
-        if work.is_blocked()
-            && let Some((reason, since)) = &work.blocker
-        {
+        if let Some((reason, since)) = self.in_the_way(work) {
             details = details.push(
                 container(
-                    text(format!("{}: {reason}", blocked_text(*since, self.today)))
+                    text(blocked_line(&reason, since, self.today))
                         .size(13)
                         .color(style::c().late),
                 )
@@ -1122,6 +1149,8 @@ impl App {
         }))
         .spacing(2)
         .wrap();
+        // With a ticket the status is Jira's to change.
+        let statuses = ticket.is_none().then_some(statuses);
         card(
             details.push(statuses).width(Fill),
             done,
@@ -1258,15 +1287,20 @@ fn when<'a>(alarm: Alarm) -> Option<El<'a>> {
     describe(alarm.time, alarm.remind).map(|t| text(t).size(12).color(style::c().muted).into())
 }
 
+pub fn blocked_line(reason: &str, since: Option<NaiveDate>, today: NaiveDate) -> String {
+    let blocked = since.map_or("Blocked".into(), |since| blocked_text(since, today));
+    format!("{blocked}: {reason}")
+}
+
 /// A short fact on a tint of its own colour.
-fn tag<'a>(label: String, color: Color) -> El<'a> {
+pub fn tag<'a>(label: String, color: Color) -> El<'a> {
     container(text(label).size(12).color(color))
         .padding([3, 8])
         .style(style::fill(color.scale_alpha(0.12), 5.0))
         .into()
 }
 
-fn empty(message: &str) -> El<'_> {
+pub fn empty(message: &str) -> El<'_> {
     text(message).size(14).color(style::c().muted).into()
 }
 

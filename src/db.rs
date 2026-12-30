@@ -138,6 +138,38 @@ CREATE TABLE leave (
 PRAGMA user_version = 11;
 ";
 
+const SCHEMA_FEATURES: &str = "
+CREATE TABLE features (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    dev TEXT,
+    stage TEXT,
+    prod TEXT
+);
+ALTER TABLE work ADD COLUMN feature INTEGER REFERENCES features(id) ON DELETE SET NULL;
+ALTER TABLE work ADD COLUMN ticket TEXT NOT NULL DEFAULT '';
+PRAGMA user_version = 12;
+";
+
+/// `waits` is a JSON list, as it is only ever read with its work.
+const SCHEMA_DELIVERY: &str = "
+ALTER TABLE features ADD COLUMN dev_first TEXT;
+ALTER TABLE features ADD COLUMN stage_first TEXT;
+ALTER TABLE features ADD COLUMN prod_first TEXT;
+ALTER TABLE features ADD COLUMN dev_done TEXT;
+ALTER TABLE features ADD COLUMN stage_done TEXT;
+ALTER TABLE features ADD COLUMN prod_done TEXT;
+ALTER TABLE features ADD COLUMN epic TEXT NOT NULL DEFAULT '';
+ALTER TABLE features ADD COLUMN design TEXT NOT NULL DEFAULT '';
+ALTER TABLE features ADD COLUMN document TEXT NOT NULL DEFAULT '';
+ALTER TABLE features ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+UPDATE features SET dev_first = dev, stage_first = stage, prod_first = prod;
+ALTER TABLE work ADD COLUMN begins TEXT;
+ALTER TABLE work ADD COLUMN waits TEXT NOT NULL DEFAULT '[]';
+PRAGMA user_version = 13;
+";
+
 /// How many daily backups are kept.
 pub const BACKUPS: usize = 14;
 
@@ -224,6 +256,12 @@ impl Db {
         }
         if version < 11 {
             tx.execute_batch(SCHEMA_LEAVE)?;
+        }
+        if version < 12 {
+            tx.execute_batch(SCHEMA_FEATURES)?;
+        }
+        if version < 13 {
+            tx.execute_batch(SCHEMA_DELIVERY)?;
         }
         tx.commit()?;
         Ok(Self { conn })
@@ -635,7 +673,8 @@ impl Db {
     pub fn work(&self) -> Result<Vec<Work>> {
         self.conn
             .prepare(
-                "SELECT id, member, title, status, due, first_due, blocker, blocked_since, time, remind, finished
+                "SELECT id, member, title, status, due, first_due, blocker, blocked_since, time, remind, finished,
+                    feature, ticket, begins, waits
                  FROM work ORDER BY due, id",
             )?
             .query_map([], |r| {
@@ -653,6 +692,12 @@ impl Db {
                     },
                     alarm: alarm(r, 8)?,
                     finished: maybe_date(r, 10)?,
+                    feature: r.get(11)?,
+                    ticket: r.get(12)?,
+                    begins: maybe_date(r, 13)?,
+                    waits: serde_json::from_str(&r.get::<_, String>(14)?).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(14, Type::Text, Box::new(e))
+                    })?,
                 })
             })?
             .collect()
@@ -778,8 +823,8 @@ impl Db {
         self.conn.execute(
             "INSERT OR REPLACE INTO work
                 (id, member, title, status, due, first_due, blocker, blocked_since, time, remind,
-                finished)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                finished, feature, ticket, begins, waits)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 (w.id != 0).then_some(w.id),
                 w.member,
@@ -792,6 +837,11 @@ impl Db {
                 time_text(w.alarm.time),
                 w.alarm.remind,
                 w.finished.map(|d| d.to_string()),
+                w.feature,
+                w.ticket,
+                w.begins.map(|d| d.to_string()),
+                serde_json::to_string(&w.waits)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -800,6 +850,84 @@ impl Db {
     pub fn delete_work(&self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM work WHERE id = ?1", [id])
+            .map(drop)
+    }
+
+    pub fn features(&self) -> Result<Vec<Feature>> {
+        self.conn
+            .prepare(
+                "SELECT id, name, notes, dev, stage, prod, dev_first, stage_first, prod_first,
+                    dev_done, stage_done, prod_done, epic, design, document, archived
+                 FROM features ORDER BY id",
+            )?
+            .query_map([], |r| {
+                let three = |at| -> Result<_> {
+                    Ok([
+                        maybe_date(r, at)?,
+                        maybe_date(r, at + 1)?,
+                        maybe_date(r, at + 2)?,
+                    ])
+                };
+                Ok(Feature {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    notes: r.get(2)?,
+                    dates: three(3)?,
+                    first: three(6)?,
+                    delivered: three(9)?,
+                    epic: r.get(12)?,
+                    design: r.get(13)?,
+                    document: r.get(14)?,
+                    archived: r.get(15)?,
+                })
+            })?
+            .collect()
+    }
+
+    /// Updates in place: replacing the row would take its work out of it.
+    pub fn save_feature(&self, f: &Feature) -> Result<i64> {
+        let text = |dates: [Option<NaiveDate>; 3]| dates.map(|date| date.map(|d| d.to_string()));
+        let [dev, stage, prod] = text(f.dates);
+        let first = text(f.first);
+        let done = text(f.delivered);
+        self.conn.query_row(
+            "INSERT INTO features (id, name, notes, dev, stage, prod, dev_first, stage_first,
+                prod_first, dev_done, stage_done, prod_done, epic, design, document, archived)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, notes = excluded.notes,
+                 dev = excluded.dev, stage = excluded.stage, prod = excluded.prod,
+                 dev_first = excluded.dev_first, stage_first = excluded.stage_first,
+                 prod_first = excluded.prod_first, dev_done = excluded.dev_done,
+                 stage_done = excluded.stage_done, prod_done = excluded.prod_done,
+                 epic = excluded.epic, design = excluded.design,
+                 document = excluded.document, archived = excluded.archived
+             RETURNING id",
+            params![
+                (f.id != 0).then_some(f.id),
+                f.name,
+                f.notes,
+                dev,
+                stage,
+                prod,
+                first[0],
+                first[1],
+                first[2],
+                done[0],
+                done[1],
+                done[2],
+                f.epic,
+                f.design,
+                f.document,
+                f.archived,
+            ],
+            |r| r.get(0),
+        )
+    }
+
+    /// Its work stays with the developers.
+    pub fn delete_feature(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM features WHERE id = ?1", [id])
             .map(drop)
     }
 
@@ -1047,6 +1175,60 @@ mod tests {
             .unwrap();
         let members = Db::init(conn).unwrap().members().unwrap();
         assert_eq!((&*members[0].name, &*members[0].contact), ("Asha", ""));
+    }
+
+    #[test]
+    fn a_version_12_database_keeps_its_features_and_their_dates() {
+        let conn = Connection::open_in_memory().unwrap();
+        for schema in [
+            SCHEMA,
+            SCHEMA_TEAM,
+            SCHEMA_CONTACT,
+            SCHEMA_REMINDERS,
+            SCHEMA_REVIEWS,
+            SCHEMA_SETTINGS,
+            SCHEMA_NOTES,
+            SCHEMA_DETAILS,
+            SCHEMA_FINISHED,
+            SCHEMA_TIMESHEET,
+            SCHEMA_LEAVE,
+            SCHEMA_FEATURES,
+        ] {
+            conn.execute_batch(schema).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO members (name) VALUES ('Maya');
+             INSERT INTO features (name, notes, dev) VALUES ('Checkout', 'Why', '2026-12-24');
+             INSERT INTO work (member, title, status, due, first_due, feature, ticket)
+             VALUES (1, 'Form', 1, '2026-12-20', '2026-12-20', 1, 'AB-1')",
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        let feature = db.features().unwrap().remove(0);
+        assert_eq!(feature.first, [Some(d("2026-12-24")), None, None]);
+        assert_eq!((&*feature.notes, feature.archived), ("Why", false));
+        let work = db.work().unwrap().remove(0);
+        assert_eq!((&*work.ticket, work.feature), ("AB-1", Some(1)));
+        assert!(work.waits.is_empty());
+
+        // Everything new comes back as it was saved.
+        let changed = Feature {
+            delivered: [Some(d("2026-12-25")), None, None],
+            epic: "AB-9".into(),
+            design: "https://a".into(),
+            document: "https://b".into(),
+            archived: true,
+            ..feature
+        };
+        db.save_feature(&changed).unwrap();
+        assert_eq!(db.features().unwrap(), [changed]);
+        let changed = Work {
+            begins: Some(d("2026-12-18")),
+            waits: vec![Wait::Work(7), Wait::Feature(1)],
+            ..work
+        };
+        db.save_work(&changed).unwrap();
+        assert_eq!(db.work().unwrap(), [changed]);
     }
 
     #[test]

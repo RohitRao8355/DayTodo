@@ -3,6 +3,7 @@
 use crate::app::{App, Message, Sheet};
 use crate::model::*;
 use crate::style;
+use crate::team::blocked_line;
 use chrono::{Days, NaiveDate};
 use iced::widget::{button, column, container, opaque, row, text, text_editor};
 use iced::{Center, Color, Element, Fill};
@@ -39,7 +40,7 @@ impl App {
         let open = work
             .iter()
             .filter(|w| w.status != Status::Done)
-            .map(|w| work_line(w, today))
+            .map(|w| self.work_line(w))
             .collect();
         part(&mut out, "Work", open);
 
@@ -111,18 +112,18 @@ impl App {
             let open: Vec<_> = work.iter().filter(|w| w.status != Status::Done).collect();
             let blocked = open
                 .iter()
-                .filter(|w| w.is_blocked())
-                .map(|w| work_line(w, today))
+                .filter(|w| self.is_blocked(w))
+                .map(|w| self.work_line(w))
                 .collect();
             let late = open
                 .iter()
-                .filter(|w| !w.is_blocked() && w.is_late(today))
-                .map(|w| work_line(w, today))
+                .filter(|w| !self.is_blocked(w) && w.is_late(today))
+                .map(|w| self.work_line(w))
                 .collect();
             let going: Vec<_> = open
                 .iter()
-                .filter(|w| !w.is_blocked() && !w.is_late(today))
-                .map(|w| work_line(w, today))
+                .filter(|w| !self.is_blocked(w) && !w.is_late(today))
+                .map(|w| self.work_line(w))
                 .collect();
             let mut section = String::new();
             part(&mut section, "Done", done);
@@ -137,6 +138,82 @@ impl App {
         if empty {
             out.push_str("\nNothing done or open yet.\n");
         }
+        out
+    }
+
+    /// Where a feature stands: dates, what is in the way, what is left.
+    pub fn feature_report(&self, feature: &Feature) -> String {
+        let today = self.today;
+        let work: Vec<_> = self.feature_work(feature.id).collect();
+        let done = work.iter().filter(|w| w.status == Status::Done).count();
+        let mut out = format!("{}, status on {}\n", feature.name, short(today));
+        if !work.is_empty() {
+            let _ = writeln!(out, "{done} of {} pieces of work done", work.len());
+        }
+        let dates = (0..STAGES.len())
+            .filter_map(|at| {
+                let stage = STAGES[at];
+                let first = feature.first[at];
+                let mut line = match (feature.delivered[at], feature.dates[at]) {
+                    (Some(day), _) => format!("{stage}: delivered {}", day_text(day, today)),
+                    (None, Some(day)) => format!("{stage}: expected {}", day_text(day, today)),
+                    (None, None) => return None,
+                };
+                let day = feature.delivered[at].or(feature.dates[at])?;
+                if let Some((slip, first)) = first.and_then(|f| Some((slip_text(day, f)?, f))) {
+                    let _ = write!(
+                        line,
+                        ", {slip} than first agreed ({})",
+                        day_text(first, today)
+                    );
+                }
+                Some(line)
+            })
+            .collect();
+        part(&mut out, "Dates", dates);
+        let named = |w: &&Work| {
+            let member = self.members.iter().find(|m| m.id == w.member);
+            let ticket = match &*w.ticket {
+                "" => String::new(),
+                id => format!("{id} "),
+            };
+            format!("{}: {ticket}{}", member.map_or("", |m| &m.name), w.title)
+        };
+        let blocked = work
+            .iter()
+            .filter_map(|w| {
+                let (reason, since) = self.in_the_way(w)?;
+                Some(format!(
+                    "{}. {}",
+                    named(w),
+                    blocked_line(&reason, since, today)
+                ))
+            })
+            .collect();
+        part(&mut out, "Blocked", blocked);
+        part(&mut out, "Dates at risk", self.warnings(feature));
+        let mut seen = std::collections::HashSet::new();
+        let requests = work
+            .iter()
+            .flat_map(|w| self.merge_requests(w))
+            .filter(|l| l.is_open() && seen.insert(&l.review.url))
+            .map(|l| {
+                let mut line = review_line(&l.review);
+                if !l.pending.is_empty() {
+                    let _ = write!(line, ". {}", l.pending);
+                }
+                line
+            })
+            .collect();
+        part(&mut out, "Open merge requests", requests);
+        let going = work
+            .iter()
+            .filter(|w| w.status != Status::Done && !self.is_blocked(w))
+            .map(|w| format!("{}. {}. {}", named(w), w.status, due_text(w.due, today)))
+            .collect();
+        part(&mut out, "In progress and planned", going);
+        let finished = work.iter().filter(|w| w.status == Status::Done);
+        part(&mut out, "Done", finished.map(named).collect());
         out
     }
 
@@ -166,6 +243,21 @@ impl App {
         // Most recent first.
         part(&mut out, "Past", lines(past.into_iter().rev().collect()));
         out
+    }
+
+    fn work_line(&self, w: &Work) -> String {
+        let today = self.today;
+        let mut line = match self.in_the_way(w) {
+            Some((reason, since)) => {
+                let blocked = since.map_or("Blocked".into(), |s| blocked_text(s, today));
+                format!("{}: {blocked}, {reason}.", w.title)
+            }
+            None => format!("{}: {}. {}.", w.title, w.status, due_text(w.due, today)),
+        };
+        if w.due != w.first_due {
+            let _ = write!(line, " First agreed for {}.", short(w.first_due));
+        }
+        line
     }
 
     pub fn sheet_box<'a>(&'a self, sheet: &'a Sheet) -> El<'a> {
@@ -224,19 +316,6 @@ fn part(out: &mut String, title: &str, lines: Vec<String>) {
             let _ = writeln!(out, "- {line}");
         }
     }
-}
-
-fn work_line(w: &Work, today: NaiveDate) -> String {
-    let mut line = match &w.blocker {
-        Some((reason, since)) if w.is_blocked() => {
-            format!("{}: {}, {reason}.", w.title, blocked_text(*since, today))
-        }
-        _ => format!("{}: {}. {}.", w.title, w.status, due_text(w.due, today)),
-    };
-    if w.due != w.first_due {
-        let _ = write!(line, " First agreed for {}.", short(w.first_due));
-    }
-    line
 }
 
 fn review_line(r: &crate::gitlab::Review) -> String {
