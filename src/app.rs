@@ -20,6 +20,9 @@ pub const TITLE_INPUT: &str = "editor-title";
 pub const SEARCH_INPUT: &str = "search";
 pub const SEARCH_LIST: &str = "search-list";
 pub const SCHEDULE: &str = "day-schedule";
+/// What a new feature's notes start with.
+const FEATURE_NOTES: &str =
+    "## Requirement\n\n## Planning\n\n## Exploration\n\n## Designs\n\n## Dependencies\n";
 /// Height of one hour in the day schedule.
 pub const HOUR: f32 = 52.0;
 
@@ -29,6 +32,7 @@ pub enum Mode {
     Week,
     Day,
     Team,
+    Features,
     Settings,
 }
 
@@ -42,6 +46,7 @@ pub enum Kind {
     /// Days away: from `date` to `last`, with the note in `title`.
     Leave,
     Member,
+    Feature,
     /// The connection settings: address in `title`, token in `contact`.
     Gitlab,
     /// The same for Jira.
@@ -130,10 +135,25 @@ pub struct Editor {
     pub literal: bool,
     /// The last day of leave.
     pub last: NaiveDate,
-    /// Whether the date picker sets that, rather than the first day.
+    /// Whether the date picker sets that, rather than the first day. For work,
+    /// whether it sets when that begins, rather than when it is due.
     pub picks_last: bool,
     /// Only used for a single day.
     pub part: DayPart,
+    /// The feature some work belongs to.
+    pub feature: Option<i64>,
+    /// The ticket of some work, or the epic of a feature.
+    pub ticket: String,
+    /// When a feature is expected on each of `STAGES`.
+    pub dates: [Option<NaiveDate>; 3],
+    /// Which of those the date picker sets.
+    pub stage: usize,
+    /// Links to a feature's design and document.
+    pub design: String,
+    pub document: String,
+    /// When work begins, if known.
+    pub begins: Option<NaiveDate>,
+    pub waits: Vec<Wait>,
 }
 
 impl Editor {
@@ -165,6 +185,14 @@ impl Editor {
             last: date,
             picks_last: false,
             part: DayPart::Full,
+            feature: None,
+            ticket: String::new(),
+            dates: [None; 3],
+            stage: 0,
+            design: String::new(),
+            document: String::new(),
+            begins: None,
+            waits: Vec::new(),
         }
     }
 
@@ -420,6 +448,32 @@ pub enum Message {
     OpenLink(String),
     AskDeleteMember,
     DeleteMember(i64),
+    SelectFeature(i64),
+    NewFeature,
+    EditFeature(i64),
+    AskDeleteFeature,
+    DeleteFeature(i64),
+    /// The feature that the edited work belongs to.
+    Feature(Option<i64>),
+    Ticket(String),
+    /// Which of a feature's dates the date picker sets.
+    PickStage(usize),
+    /// Also clears the day some work begins.
+    ClearStage,
+    Design(String),
+    Document(String),
+    AddWait(Wait),
+    RemoveWait(Wait),
+    /// Marks this stage of a feature delivered today, or takes that back.
+    Deliver(i64, usize),
+    Archive(i64, bool),
+    ShowArchived(bool),
+    /// Finished work in the timeline too.
+    TimelineDone(bool),
+    FeatureStatus(i64),
+    /// Adds the tickets of a feature's epic as work.
+    ImportEpic(i64),
+    EpicFetched(i64, Result<Vec<jira::Child>, String>),
     /// Work, an action item, a note or leave for this member.
     NewFor(Kind, i64),
     EditWork(i64),
@@ -496,6 +550,18 @@ pub struct App {
     /// The developer whose page is open.
     pub member: Option<i64>,
     pub confirm_member: bool,
+    pub features: Vec<Feature>,
+    /// Each feature's notes, read as Markdown.
+    pub feature_text: std::collections::HashMap<i64, Vec<iced::widget::markdown::Item>>,
+    /// The feature whose page is open.
+    pub feature: Option<i64>,
+    pub confirm_feature: bool,
+    pub show_archived: bool,
+    pub timeline_done: bool,
+    /// The feature whose epic is being read.
+    pub importing: Option<i64>,
+    /// The feature last imported to, and how that went.
+    pub imported: Option<(i64, String)>,
     pub show_done: bool,
     /// The sections of a developer's page that show only their heading.
     pub folded: Vec<String>,
@@ -580,6 +646,14 @@ impl App {
             task_text: Default::default(),
             member: None,
             confirm_member: false,
+            features: Vec::new(),
+            feature_text: Default::default(),
+            feature: None,
+            confirm_feature: false,
+            show_archived: false,
+            timeline_done: false,
+            importing: None,
+            imported: None,
             show_done: false,
             folded: Vec::new(),
             show_notes: false,
@@ -650,7 +724,17 @@ impl App {
         } else {
             Scope::Mine
         };
-        std::thread::spawn(move || send.send(gitlab::fetch(&config, &members, scope)));
+        let tickets = self.ticket_links();
+        std::thread::spawn(move || {
+            let answer = gitlab::fetch(&config, &members, scope).map(|fetched| {
+                let authors: Vec<String> = fetched.accounts.values().flatten().cloned().collect();
+                Fetched {
+                    tickets: gitlab::linked(&config, &tickets, &authors),
+                    ..fetched
+                }
+            });
+            let _ = send.send(answer);
+        });
         Command::perform(receive, move |answer| {
             let answer = answer.unwrap_or_else(|_| Err("The GitLab check stopped early.".into()));
             Message::Fetched(request, answer)
@@ -683,11 +767,167 @@ impl App {
         let request = self.jira.request;
         let members = self.members.clone();
         let (send, receive) = iced::futures::channel::oneshot::channel();
-        std::thread::spawn(move || send.send(jira::fetch(&config, &members)));
+        let ids: Vec<String> = self.ticket_links().into_iter().map(|t| t.0).collect();
+        std::thread::spawn(move || {
+            let answer = jira::fetch(&config, &members).map(|fetched| jira::Fetched {
+                tickets: jira::tickets(&config, &ids),
+                ..fetched
+            });
+            let _ = send.send(answer);
+        });
         Command::perform(receive, move |answer| {
             let answer = answer.unwrap_or_else(|_| Err("The Jira check stopped early.".into()));
             Message::JiraFetched(request, answer)
         })
+    }
+
+    /// The tickets to follow, with the merge requests Jira links to them.
+    /// Work that is done is left alone, unless its feature is still going on.
+    fn ticket_links(&self) -> Vec<(String, Vec<String>)> {
+        let ids: std::collections::BTreeSet<&String> = self
+            .work
+            .iter()
+            .filter(|w| !w.ticket.is_empty())
+            .filter(|w| {
+                let current = |f: &Feature| Some(f.id) == w.feature && !f.archived;
+                w.status != Status::Done || self.features.iter().any(current)
+            })
+            .map(|w| &w.ticket)
+            .collect();
+        ids.into_iter()
+            .map(|id| {
+                let ticket = self.ticket(id);
+                (id.clone(), ticket.map_or(Vec::new(), |t| t.links.clone()))
+            })
+            .collect()
+    }
+
+    /// What Jira last said about a ticket.
+    pub fn ticket(&self, id: &str) -> Option<&jira::Ticket> {
+        self.jira.fetched.tickets.get(id)?.as_ref().ok()
+    }
+
+    /// Gives work with a ticket the status it has in Jira, and its title if
+    /// only the ticket was typed.
+    fn follow_jira(&mut self) {
+        let mut changed = Vec::new();
+        for work in &self.work {
+            let Some(ticket) = self.ticket(&work.ticket) else {
+                continue;
+            };
+            let mut now = work.clone();
+            now.status = ticket.progress;
+            now.finished = self.finished(now.status == Status::Done, work.finished);
+            now.begins = begun(now.status, work.begins, work.due, self.today);
+            if now.title == now.ticket && !ticket.title.is_empty() {
+                now.title.clone_from(&ticket.title);
+            }
+            if now != *work {
+                changed.push(now);
+            }
+        }
+        if !changed.is_empty() {
+            let saved = changed
+                .iter()
+                .try_for_each(|w| self.db.save_work(w).map(drop));
+            self.check(saved);
+            self.reload();
+        }
+    }
+
+    fn import_epic(&mut self, id: i64) -> Command<Message> {
+        let feature = self.features.iter().find(|f| f.id == id);
+        let (Some(feature), Some(config)) = (feature, self.jira.config.clone()) else {
+            return Command::none();
+        };
+        let epic = feature.epic.clone();
+        if epic.is_empty() {
+            return Command::none();
+        }
+        let members = self.members.clone();
+        self.importing = Some(id);
+        self.imported = None;
+        let (send, receive) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(jira::epic(&config, &epic, &members));
+        });
+        Command::perform(receive, move |answer| {
+            let answer = answer.unwrap_or_else(|_| Err("The Jira check stopped early.".into()));
+            Message::EpicFetched(id, answer)
+        })
+    }
+
+    /// Adds what is new in the epic. Work that already has the ticket is kept
+    /// as it is, and only joins the feature if it was in none.
+    fn add_tickets(&mut self, feature: &Feature, found: Vec<jira::Child>) -> Command<Message> {
+        let mut added = 0;
+        let mut left_out = Vec::new();
+        let mut save = Vec::new();
+        for child in found {
+            let mut known = self
+                .work
+                .iter()
+                .filter(|w| w.ticket == child.key)
+                .peekable();
+            if known.peek().is_some() {
+                save.extend(known.filter(|w| w.feature.is_none()).map(|w| Work {
+                    feature: Some(feature.id),
+                    ..w.clone()
+                }));
+                continue;
+            }
+            let Some(member) = child.member else {
+                let who = match &*child.assignee {
+                    "" => "nobody",
+                    name => name,
+                };
+                left_out.push(format!("{} ({who})", child.key));
+                continue;
+            };
+            let due = child
+                .due
+                .or(feature.next().map(|n| n.1))
+                .unwrap_or(self.today + Days::new(7));
+            added += 1;
+            save.push(Work {
+                id: 0,
+                member,
+                title: if child.title.is_empty() {
+                    child.key.clone()
+                } else {
+                    child.title
+                },
+                status: child.progress,
+                due,
+                first_due: due,
+                blocker: None,
+                alarm: Alarm::default(),
+                finished: child.finished,
+                feature: Some(feature.id),
+                ticket: child.key,
+                begins: begun(child.progress, None, due, self.today),
+                waits: Vec::new(),
+            });
+        }
+        let saved = save.iter().try_for_each(|w| self.db.save_work(w).map(drop));
+        if !self.stored(saved) {
+            return Command::none();
+        }
+        let mut words = match added {
+            0 => "No new tickets to add.".to_owned(),
+            1 => "Added 1 ticket.".to_owned(),
+            n => format!("Added {n} tickets."),
+        };
+        if !left_out.is_empty() {
+            words.push_str(" Left out, as nobody on your team has them: ");
+            words.push_str(&left_out.join(", "));
+            words.push('.');
+        }
+        self.imported = Some((feature.id, words));
+        if save.is_empty() {
+            return Command::none();
+        }
+        Command::batch([self.refresh(), self.refresh_jira()])
     }
 
     fn save_jira(&mut self) -> Command<Message> {
@@ -886,9 +1126,10 @@ impl App {
                 self.db.actions()?,
                 self.db.notes()?,
                 self.db.leave()?,
+                self.db.features()?,
             ))
         })();
-        if let Some((members, work, actions, notes, leave)) = self.check(team) {
+        if let Some((members, work, actions, notes, leave, features)) = self.check(team) {
             self.members = members;
             self.work = work;
             self.actions = actions;
@@ -900,6 +1141,15 @@ impl App {
             self.leave = leave;
             if !self.members.iter().any(|m| Some(m.id) == self.member) {
                 self.member = self.members.first().map(|m| m.id);
+            }
+            self.feature_text = features
+                .iter()
+                .map(|f| (f.id, iced::widget::markdown::parse(&f.notes).collect()))
+                .collect();
+            self.features = features;
+            if !self.features.iter().any(|f| Some(f.id) == self.feature) {
+                let mut current = self.features.iter().filter(|f| !f.archived);
+                self.feature = current.next().map(|f| f.id);
             }
         }
         let loaded = (|| Ok((self.db.projects()?, self.db.tasks()?, self.db.events()?)))();
@@ -975,7 +1225,7 @@ impl App {
                     Mode::Week => self.focus + Days::new(7),
                     Mode::Day if by < 0 => self.focus - Days::new(1),
                     Mode::Day => self.focus + Days::new(1),
-                    Mode::Team | Mode::Settings => self.focus,
+                    Mode::Team | Mode::Features | Mode::Settings => self.focus,
                 };
                 return self.scroll_schedule();
             }
@@ -1057,6 +1307,16 @@ impl App {
                 self.edit(|e| {
                     if e.kind == Kind::Leave {
                         return e.set_leave_day(date);
+                    }
+                    if e.kind == Kind::Feature {
+                        e.dates[e.stage] = Some(date);
+                        e.month = date;
+                        return;
+                    }
+                    if e.kind == Kind::Work && e.picks_last {
+                        e.begins = Some(date);
+                        e.month = date;
+                        return;
                     }
                     e.settle(today);
                     e.set_date(date);
@@ -1279,9 +1539,16 @@ impl App {
                     self.jira.fetching = false;
                     match answer {
                         Ok(fetched) => {
+                            let links = self.ticket_links();
                             self.jira.fetched = fetched;
                             self.jira.error = None;
                             self.jira.at = Some(chrono::Local::now().time());
+                            // Before the work changes, which may drop tickets.
+                            let linked = self.ticket_links() != links;
+                            self.follow_jira();
+                            if linked {
+                                return self.refresh();
+                            }
                         }
                         Err(error) => self.jira.error = Some(error),
                     }
@@ -1351,6 +1618,105 @@ impl App {
                 let result = self.db.delete_member(id);
                 self.stored(result);
             }
+            Message::SelectFeature(id) => {
+                self.feature = Some(id);
+                self.confirm_feature = false;
+                self.timeline_done = false;
+            }
+            Message::NewFeature => {
+                return self.open(Editor {
+                    note: text_editor::Content::with_text(FEATURE_NOTES),
+                    ..Editor::blank(Kind::Feature, self.today)
+                });
+            }
+            Message::EditFeature(id) => {
+                if let Some(feature) = self.features.iter().find(|f| f.id == id) {
+                    return self.open(Editor {
+                        id,
+                        title: feature.name.clone(),
+                        note: text_editor::Content::with_text(&feature.notes),
+                        dates: feature.dates,
+                        ticket: feature.epic.clone(),
+                        design: feature.design.clone(),
+                        document: feature.document.clone(),
+                        month: feature.dates[0].unwrap_or(self.today),
+                        ..Editor::blank(Kind::Feature, self.today)
+                    });
+                }
+            }
+            Message::AskDeleteFeature => self.confirm_feature = true,
+            Message::DeleteFeature(id) => {
+                self.confirm_feature = false;
+                // Deleted work may point at this feature.
+                self.deleted = None;
+                let result = self.db.delete_feature(id);
+                self.stored(result);
+            }
+            Message::Feature(feature) => self.edit(|e| {
+                e.feature = feature;
+                // Work cannot wait for the feature it is part of.
+                e.waits
+                    .retain(|w| !matches!(w, Wait::Feature(id) if Some(*id) == feature));
+            }),
+            Message::Ticket(ticket) => self.edit(|e| e.ticket = ticket),
+            Message::PickStage(stage) => self.edit(|e| {
+                e.stage = stage;
+                e.month = e.dates[stage].unwrap_or(e.month);
+            }),
+            Message::ClearStage => self.edit(|e| {
+                if e.kind == Kind::Work {
+                    e.begins = None;
+                } else {
+                    e.dates[e.stage] = None;
+                }
+            }),
+            Message::Design(link) => self.edit(|e| e.design = link),
+            Message::Document(link) => self.edit(|e| e.document = link),
+            Message::AddWait(wait) => self.edit(|e| {
+                if !e.waits.contains(&wait) {
+                    e.waits.push(wait);
+                }
+            }),
+            Message::RemoveWait(wait) => self.edit(|e| e.waits.retain(|w| *w != wait)),
+            Message::Deliver(id, stage) => {
+                if let Some(feature) = self.features.iter().find(|f| f.id == id) {
+                    let mut feature = feature.clone();
+                    feature.delivered[stage] = match feature.delivered[stage] {
+                        Some(_) => None,
+                        None => Some(self.today),
+                    };
+                    let result = self.db.save_feature(&feature);
+                    self.stored(result);
+                }
+            }
+            Message::Archive(id, archived) => {
+                if let Some(feature) = self.features.iter().find(|f| f.id == id) {
+                    let result = self.db.save_feature(&Feature {
+                        archived,
+                        ..feature.clone()
+                    });
+                    self.confirm_feature = false;
+                    self.stored(result);
+                }
+            }
+            Message::ShowArchived(show) => self.show_archived = show,
+            Message::TimelineDone(show) => self.timeline_done = show,
+            Message::FeatureStatus(id) => {
+                if let Some(feature) = self.features.iter().find(|f| f.id == id) {
+                    let title = format!("Status of {}", feature.name);
+                    self.sheet = Some(Sheet::new(title, &self.feature_report(feature)));
+                }
+            }
+            Message::ImportEpic(id) => return self.import_epic(id),
+            Message::EpicFetched(id, answer) => {
+                self.importing = None;
+                let feature = self.features.iter().find(|f| f.id == id).cloned();
+                match (feature, answer) {
+                    (Some(feature), Ok(found)) => return self.add_tickets(&feature, found),
+                    (_, Err(error)) => self.imported = Some((id, error)),
+                    (None, _) => {}
+                }
+            }
             Message::NewFor(kind, member) => {
                 // Notes and leave start at today; the rest is due in a week.
                 let days = if matches!(kind, Kind::Note | Kind::Leave) {
@@ -1358,8 +1724,10 @@ impl App {
                 } else {
                     7
                 };
+                let feature = self.feature.filter(|_| self.mode == Mode::Features);
                 return self.open(Editor {
                     member,
+                    feature,
                     ..Editor::blank(kind, self.today + Days::new(days))
                 });
             }
@@ -1370,6 +1738,10 @@ impl App {
                         title: work.title.clone(),
                         member: work.member,
                         status: work.status,
+                        feature: work.feature,
+                        ticket: work.ticket.clone(),
+                        begins: work.begins,
+                        waits: work.waits.clone(),
                         blocker: work.blocker.clone().map(|b| b.0).unwrap_or_default(),
                         start: alarm_text(work.alarm),
                         remind: work.alarm.time.map_or(Some(30), |_| work.alarm.remind),
@@ -1414,7 +1786,11 @@ impl App {
             }
             Message::PickLast(last) => self.edit(|e| {
                 e.picks_last = last;
-                e.month = if last { e.last } else { e.date };
+                e.month = match e.kind {
+                    Kind::Work if last => e.begins.unwrap_or(e.date),
+                    _ if last => e.last,
+                    _ => e.date,
+                };
             }),
             Message::Part(part) => self.edit(|e| e.part = part),
             Message::NoteText(action) => self.edit(|e| e.note.perform(action)),
@@ -1425,6 +1801,7 @@ impl App {
                     let result = self.db.save_work(&Work {
                         status,
                         finished: self.finished(status == Status::Done, work.finished),
+                        begins: begun(status, work.begins, work.due, self.today),
                         ..work.clone()
                     });
                     self.stored(result);
@@ -1541,6 +1918,10 @@ impl App {
         // It may come from a notification about something saved elsewhere.
         self.reload();
         self.search = None;
+        if kind == Kind::Feature && self.features.iter().any(|f| f.id == id) {
+            self.mode = Mode::Features;
+            return self.update(Message::SelectFeature(id));
+        }
         let day = match kind {
             Kind::Task => self.task(id).map(|t| t.date),
             Kind::Event => self.events.iter().find(|e| e.id == id).map(|e| {
@@ -1660,18 +2041,43 @@ impl App {
                 }
             },
         };
+        let mut pages = [String::new(), String::new()];
+        for (page, typed) in pages.iter_mut().zip([&editor.design, &editor.document]) {
+            if !typed.trim().is_empty() {
+                match gitlab::web_link(typed) {
+                    Some(link) => *page = link,
+                    None => {
+                        editor.error = Some("Enter links that start with https://.");
+                        return Command::none();
+                    }
+                }
+            }
+        }
+        let ticket = match editor.ticket.trim() {
+            "" => String::new(),
+            typed => match ticket_id(typed) {
+                Some(id) => id,
+                None => {
+                    editor.error = Some("Write the ticket like AB-101.");
+                    return Command::none();
+                }
+            },
+        };
         editor.settle(self.today);
         // Typed but not added yet.
         editor.add_step();
         // A note has no title, only text.
         let title = if editor.kind == Kind::Note {
             editor.note.text().trim().to_owned()
+        } else if editor.title.trim().is_empty() && editor.kind == Kind::Work {
+            // Jira fills in the title of a ticket.
+            ticket.clone()
         } else {
             editor.title.trim().to_owned()
         };
         if title.is_empty() && editor.kind != Kind::Leave {
             editor.error = Some(match editor.kind {
-                Kind::Member => "Enter a name.",
+                Kind::Member | Kind::Feature => "Enter a name.",
                 Kind::Note => "Write a note.",
                 _ => "Enter a title.",
             });
@@ -1691,6 +2097,12 @@ impl App {
                 }
             },
         };
+        if editor.kind == Kind::Work && editor.begins.is_some_and(|b| b > date) {
+            editor.error = Some("It cannot begin after it is due.");
+            return Command::none();
+        }
+        let mut new_ticket = false;
+        let today = self.today;
         let result = match editor.kind {
             Kind::Task => {
                 let old = editor.task.as_ref();
@@ -1731,8 +2143,10 @@ impl App {
                 })
             }
             Kind::Work => {
+                let begins = begun(editor.status, editor.begins, date, today);
                 let old = self.work.iter().find(|w| w.id == editor.id);
                 let reason = editor.blocker.trim();
+                new_ticket = !ticket.is_empty() && old.is_none_or(|w| w.ticket != ticket);
                 // Rewording a blocker does not restart its clock.
                 let since = old
                     .and_then(|w| w.blocker.as_ref())
@@ -1748,6 +2162,10 @@ impl App {
                     alarm,
                     finished: (editor.status == Status::Done)
                         .then(|| old.and_then(|w| w.finished).unwrap_or(self.today)),
+                    feature: editor.feature,
+                    ticket,
+                    begins,
+                    waits: editor.waits.clone(),
                 })
             }
             Kind::Action => {
@@ -1787,6 +2205,23 @@ impl App {
                 contact: editor.contact.trim().to_owned(),
                 timesheet,
             }),
+            Kind::Feature => {
+                let old = self.features.iter().find(|f| f.id == editor.id);
+                let old = old.cloned().unwrap_or_default();
+                new_ticket = !ticket.is_empty() && old.epic != ticket;
+                let [design, document] = pages;
+                self.db.save_feature(&Feature {
+                    id: editor.id,
+                    name: title,
+                    notes: editor.note.text().trim_end().to_owned(),
+                    dates: editor.dates,
+                    first: std::array::from_fn(|at| old.first[at].or(editor.dates[at])),
+                    epic: ticket,
+                    design,
+                    document,
+                    ..old
+                })
+            }
             Kind::Gitlab | Kind::Jira => return Command::none(),
         };
         let kind = editor.kind;
@@ -1797,6 +2232,20 @@ impl App {
             if kind == Kind::Member {
                 self.member = id;
                 self.confirm_member = false;
+                return Command::batch([self.refresh(), self.refresh_jira()]);
+            }
+            if kind == Kind::Feature {
+                self.feature = id;
+                self.confirm_feature = false;
+                return match id {
+                    Some(id) if new_ticket => self.import_epic(id),
+                    _ => Command::none(),
+                };
+            }
+            if kind == Kind::Work {
+                self.follow_jira();
+            }
+            if new_ticket {
                 return Command::batch([self.refresh(), self.refresh_jira()]);
             }
         }
@@ -1852,8 +2301,8 @@ impl App {
                     .map(Deleted::Leave),
                 self.db.delete_leave(editor.id),
             ),
-            // Developers are removed on their page, after a confirmation.
-            Kind::Member => return,
+            // Developers and features are removed on their page, after a confirmation.
+            Kind::Member | Kind::Feature => return,
             Kind::Gitlab => return self.disconnect(),
             Kind::Jira => return self.disconnect_jira(),
         };
@@ -1893,6 +2342,7 @@ impl App {
             Key::Character("w") => Message::Show(Mode::Week),
             Key::Character("d") => Message::Show(Mode::Day),
             Key::Character("p") => Message::Show(Mode::Team),
+            Key::Character("f") => Message::Show(Mode::Features),
             Key::Character("s") => Message::Show(Mode::Settings),
             Key::Character("t") => Message::GoToday,
             Key::Character("/") => Message::OpenSearch,
@@ -1903,13 +2353,13 @@ impl App {
 
     /// Today when it is on screen, otherwise the start of what is.
     pub fn default_day(&self) -> NaiveDate {
-        if matches!(self.mode, Mode::Team | Mode::Settings) {
+        if matches!(self.mode, Mode::Team | Mode::Features | Mode::Settings) {
             return self.today;
         }
         let start: fn(NaiveDate) -> NaiveDate = match self.mode {
             Mode::Month => first_of_month,
             Mode::Week => week_start,
-            Mode::Day | Mode::Team | Mode::Settings => |day| day,
+            Mode::Day | Mode::Team | Mode::Features | Mode::Settings => |day| day,
         };
         if start(self.focus) == start(self.today) {
             self.today
@@ -1917,6 +2367,18 @@ impl App {
             start(self.focus)
         }
     }
+}
+
+/// When some work began: the day already known, or today once it is under way.
+/// It never begins after it is due.
+fn begun(
+    status: Status,
+    before: Option<NaiveDate>,
+    due: NaiveDate,
+    today: NaiveDate,
+) -> Option<NaiveDate> {
+    let going = !matches!(status, Status::NotStarted | Status::Done);
+    before.or_else(|| going.then(|| today.min(due)))
 }
 
 fn open_window(size: Size) -> Command<Message> {

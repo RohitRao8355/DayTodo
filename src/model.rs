@@ -336,13 +336,69 @@ pub struct Work {
     pub alarm: Alarm,
     /// When it was marked done.
     pub finished: Option<NaiveDate>,
+    pub feature: Option<i64>,
+    /// Such as "AB-101", empty if not given.
+    pub ticket: String,
+    /// When it is planned to begin, or first got under way.
+    pub begins: Option<NaiveDate>,
+    /// What has to be done first.
+    pub waits: Vec<Wait>,
+}
+
+/// Something that work waits for. It may have been deleted since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum Wait {
+    Work(i64),
+    Feature(i64),
+}
+
+/// Where a feature is delivered to, in order.
+pub const STAGES: [&str; 3] = ["Dev", "Stage", "Prod"];
+
+/// Something several developers deliver together.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Feature {
+    /// 0 until saved.
+    pub id: i64,
+    pub name: String,
+    /// Requirements, plans, designs and so on, as Markdown.
+    pub notes: String,
+    /// When it is expected on each of `STAGES`.
+    pub dates: [Option<NaiveDate>; 3],
+    /// The dates first agreed, kept so that slips stay visible.
+    pub first: [Option<NaiveDate>; 3],
+    /// When it got to each stage.
+    pub delivered: [Option<NaiveDate>; 3],
+    /// Its epic in Jira, empty if not given.
+    pub epic: String,
+    /// Web pages, empty if not given.
+    pub design: String,
+    pub document: String,
+    /// Finished with, and out of the way.
+    pub archived: bool,
+}
+
+impl Feature {
+    /// The first stage still to come that has a date.
+    pub fn next(&self) -> Option<(usize, NaiveDate)> {
+        (0..STAGES.len())
+            .filter(|&at| self.delivered[at].is_none())
+            .find_map(|at| Some((at, self.dates[at]?)))
+    }
+}
+
+/// How far a date is from the one agreed, if it is.
+pub fn slip_text(day: NaiveDate, agreed: NaiveDate) -> Option<String> {
+    let days = (day - agreed).num_days();
+    let unit = if days.abs() == 1 { "day" } else { "days" };
+    match days {
+        0 => None,
+        1.. => Some(format!("{days} {unit} later")),
+        _ => Some(format!("{} {unit} earlier", -days)),
+    }
 }
 
 impl Work {
-    pub fn is_blocked(&self) -> bool {
-        self.blocker.is_some() && self.status != Status::Done
-    }
-
     pub fn is_late(&self, today: NaiveDate) -> bool {
         self.status != Status::Done && self.due < today
     }
@@ -475,19 +531,30 @@ pub fn split_ticket(title: &str) -> (Option<&str>, &str) {
         .unwrap_or(title.len());
     let (ticket, rest) = title.split_at(end);
     let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || ":|-".contains(c));
-    let is_ticket = ticket.split_once('-').is_some_and(|(key, number)| {
-        key.starts_with(|c: char| c.is_ascii_uppercase())
-            && key
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-            && !number.is_empty()
-            && number.chars().all(|c| c.is_ascii_digit())
-    });
-    if is_ticket && !rest.is_empty() {
+    if is_ticket(ticket) && !rest.is_empty() {
         (Some(ticket), rest)
     } else {
         (None, title)
     }
+}
+
+fn is_ticket(text: &str) -> bool {
+    text.split_once('-').is_some_and(|(key, number)| {
+        key.starts_with(|c: char| c.is_ascii_uppercase())
+            && key
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && !number.is_empty()
+            && number.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
+/// Reads a typed ticket such as "ab-101", or the address of its page.
+pub fn ticket_id(typed: &str) -> Option<String> {
+    let path = typed.trim().split(['?', '#']).next()?;
+    let id = path.trim_end_matches('/').rsplit('/').next()?;
+    let id = id.to_ascii_uppercase();
+    is_ticket(&id).then_some(id)
 }
 
 pub fn blocked_text(since: NaiveDate, today: NaiveDate) -> String {

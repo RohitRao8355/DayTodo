@@ -599,6 +599,10 @@ fn current_work_prefers_what_is_under_way() {
                 blocker: None,
                 alarm: Alarm::default(),
                 finished: None,
+                feature: None,
+                ticket: String::new(),
+                begins: None,
+                waits: Vec::new(),
             })
             .unwrap();
     }
@@ -1352,6 +1356,7 @@ fn review_requests_are_announced_once_until_asked_again() {
     use crate::reminders::{Reminder, announce};
     let (mut app, member) = with_member("Leo");
     let fetched = |numbers: &[(i32, bool)]| Fetched {
+        tickets: Default::default(),
         waiting: Vec::new(),
         others: None,
         accounts: [(member, Ok("leo".into()))].into(),
@@ -1394,6 +1399,7 @@ fn review_requests_are_announced_once_until_asked_again() {
 
     // An account GitLab could not find this time changes nothing.
     let unknown = Fetched {
+        tickets: Default::default(),
         waiting: Vec::new(),
         others: None,
         accounts: [(member, Err("hidden".into()))].into(),
@@ -1472,6 +1478,7 @@ fn settings_are_remembered() {
 fn review_requests_missed_while_off_do_not_pile_up() {
     let (mut app, member) = with_member("Leo");
     let fetched = |count: i32| Fetched {
+        tickets: Default::default(),
         waiting: Vec::new(),
         others: None,
         accounts: [(member, Ok("leo".into()))].into(),
@@ -1594,6 +1601,312 @@ fn midnight_moves_today_without_losing_your_place() {
 
 /// `DAYTODO_SHOTS=/some/dir cargo test shots` writes PNGs of each screen.
 #[test]
+fn a_feature_gathers_blockers_dates_and_merge_requests_per_developer() {
+    let (mut app, maya) = with_member("Maya");
+    add_member(&mut app, "Asha");
+    app.mode = Mode::Month;
+    click(&mut app, "Features");
+    click(&mut app, "Add feature");
+    let _ = app.update(Message::Title("Checkout".into()));
+    let _ = app.update(Message::Date(d("2026-12-24")));
+    let _ = app.update(Message::PickStage(2));
+    let _ = app.update(Message::Date(d("2026-12-31")));
+    let _ = app.update(Message::Save);
+    let feature = app.features[0].clone();
+    assert_eq!(
+        feature.dates,
+        [Some(d("2026-12-24")), None, Some(d("2026-12-31"))]
+    );
+    assert!(feature.notes.contains("## Dependencies"));
+
+    // Only a ticket, typed as its address. Jira gives the rest.
+    click(&mut app, "Maya");
+    let _ = app.update(Message::Ticket("nonsense".into()));
+    let _ = app.update(Message::Save);
+    assert!(app.editor.as_ref().unwrap().error.is_some());
+    let _ = app.update(Message::Ticket(
+        "https://jira.example.com/browse/AB-1".into(),
+    ));
+    let _ = app.update(Message::Blocker("API access".into()));
+    let _ = app.update(Message::Save);
+    assert_eq!(
+        (&*app.work[0].title, &*app.work[0].ticket),
+        ("AB-1", "AB-1")
+    );
+    assert_eq!(app.work[0].feature, Some(feature.id));
+
+    let mut answer = jira::Fetched::default();
+    answer.tickets.insert(
+        "AB-1".into(),
+        Ok(jira::Ticket {
+            title: "Payment form".into(),
+            status: "Code Review".into(),
+            progress: Status::InReview,
+            links: Vec::new(),
+        }),
+    );
+    let _ = app.update(Message::JiraFetched(app.jira.request, Ok(answer)));
+    let work = app.work[0].clone();
+    assert_eq!(
+        (&*work.title, work.status),
+        ("Payment form", Status::InReview)
+    );
+
+    let request = |number: i32, state: &str| gitlab::Linked {
+        state: state.into(),
+        pending: "Waiting for Asha".into(),
+        review: Review {
+            member: 0,
+            title: format!("AB-1 Part {number}"),
+            reference: format!("web/app!{number}"),
+            url: format!("https://git/{number}"),
+            draft: false,
+            opened: chrono::Local::now(),
+            since: app.today,
+            verdict: None,
+            pipeline_failed: false,
+            unresolved: 0,
+        },
+    };
+    let mut fetched = Fetched::default();
+    let found = vec![request(2, "opened"), request(1, "merged")];
+    fetched.tickets.insert("AB-1".into(), Ok(found));
+    let _ = app.update(Message::Fetched(app.request, Ok(fetched)));
+    ui(&mut app, |ui| {
+        for label in [
+            "Blockers",
+            "API access",
+            "Code Review in Jira",
+            "1 open merge request",
+            "Part 2",
+            "Waiting for Asha",
+            "web/app!1 merged",
+            "Expected Sun 27 Dec",
+            "0 of 1 done",
+            "Thu 31 Dec",
+        ] {
+            assert!(ui.find(label).is_ok(), "{label}");
+        }
+        assert!(ui.find("Testing").is_err(), "the status is Jira's");
+    });
+    if let Some(dir) = std::env::var_os("DAYTODO_SHOTS") {
+        let dir = std::path::PathBuf::from(dir);
+        snap(&app, &dir.join("features"), SIZE);
+        let _ = app.update(Message::EditFeature(feature.id));
+        snap(&app, &dir.join("feature-dialog"), SIZE);
+        let _ = app.update(Message::EditWork(work.id));
+        snap(&app, &dir.join("feature-work"), Size::new(1000.0, 640.0));
+        let _ = app.update(Message::CloseEditor);
+    }
+
+    // Editing the feature keeps its work, and so does deleting it.
+    let _ = app.update(Message::EditFeature(feature.id));
+    let _ = app.update(Message::Title("New checkout".into()));
+    let _ = app.update(Message::Save);
+    assert_eq!(app.work[0].feature, Some(feature.id));
+    click(&mut app, "Delete");
+    click(&mut app, "Delete feature, keep its work");
+    assert!(app.features.is_empty());
+    assert_eq!((app.work[0].member, app.work[0].feature), (maya, None));
+}
+
+#[test]
+fn a_feature_warns_about_dates_waits_and_can_be_delivered_and_archived() {
+    let (mut app, maya) = with_member("Maya");
+    add_member(&mut app, "Asha");
+    let asha = app.members[1].id;
+    app.mode = Mode::Features;
+    let _ = app.update(Message::NewFeature);
+    let _ = app.update(Message::Title("Checkout".into()));
+    let _ = app.update(Message::Date(d("2026-12-24")));
+    let _ = app.update(Message::PickStage(2));
+    let _ = app.update(Message::Date(d("2026-12-31")));
+    let _ = app.update(Message::Design("not a link".into()));
+    let _ = app.update(Message::Save);
+    assert!(app.editor.as_ref().unwrap().error.is_some());
+    let _ = app.update(Message::Design("https://design.example.com/1".into()));
+    let _ = app.update(Message::Save);
+    let feature = app.features[0].id;
+
+    let new_work = |app: &mut App, member, title: &str, begins, due| {
+        let _ = app.update(Message::NewFor(Kind::Work, member));
+        let _ = app.update(Message::Title(title.into()));
+        let _ = app.update(Message::Date(d(due)));
+        let _ = app.update(Message::PickLast(true));
+        let _ = app.update(Message::Date(d(begins)));
+    };
+    new_work(&mut app, maya, "Payment API", "2026-12-15", "2026-12-28");
+    let _ = app.update(Message::Save);
+    let api = find_work(&app, "Payment API");
+    assert_eq!(api.begins, Some(d("2026-12-15")));
+
+    // It cannot begin after it is due.
+    new_work(&mut app, asha, "Payment form", "2026-12-30", "2026-12-23");
+    let _ = app.update(Message::AddWait(Wait::Work(api.id)));
+    let _ = app.update(Message::Save);
+    assert!(app.editor.as_ref().unwrap().error.is_some());
+    let _ = app.update(Message::Date(d("2026-12-21")));
+    let _ = app.update(Message::Save);
+    let form = find_work(&app, "Payment form");
+    assert!(app.is_blocked(&form) && !app.is_blocked(&api));
+    // Asking for the opposite as well would block both for good.
+    assert!(app.leads_to(Wait::Work(form.id), api.id));
+    assert!(app.leads_to(Wait::Feature(feature), api.id));
+    assert!(!app.leads_to(Wait::Work(api.id), form.id));
+
+    app.db
+        .save_leave(&Leave {
+            id: 0,
+            member: asha,
+            first: d("2026-12-22"),
+            last: d("2026-12-22"),
+            part: DayPart::Full,
+            note: String::new(),
+        })
+        .unwrap();
+    app.reload();
+    let warnings = app.warnings(&app.features[0]);
+    assert_eq!(
+        warnings,
+        [
+            "Maya: Payment API is due Mon 28 Dec, after Dev on Thu 24 Dec",
+            "Asha is away Tue 22 Dec, before Dev on Thu 24 Dec",
+            "Asha: Payment form is due Wed 23 Dec, before Payment API that it waits for, \
+             due Mon 28 Dec",
+        ]
+    );
+
+    // The first promise stays after the date moves.
+    let _ = app.update(Message::EditFeature(feature));
+    let _ = app.update(Message::Date(d("2026-12-29")));
+    let _ = app.update(Message::Save);
+    assert_eq!(app.features[0].first[0], Some(d("2026-12-24")));
+    ui(&mut app, |ui| {
+        for label in [
+            "Design",
+            "Dates at risk",
+            "5 days later than Thu 24 Dec",
+            "Waits for Maya: Payment API",
+            "Timeline",
+            "On track",
+        ] {
+            assert!(ui.find(label).is_ok(), "{label}");
+        }
+    });
+    if let Some(dir) = std::env::var_os("DAYTODO_SHOTS") {
+        let dir = std::path::PathBuf::from(dir);
+        snap(&app, &dir.join("feature-page"), Size::new(1320.0, 1500.0));
+        snap(&app, &dir.join("feature-small"), Size::new(1000.0, 900.0));
+        let _ = app.update(Message::EditWork(form.id));
+        snap(&app, &dir.join("work-dialog"), Size::new(1000.0, 640.0));
+        let _ = app.update(Message::EditFeature(feature));
+        snap(&app, &dir.join("feature-edit"), Size::new(1000.0, 640.0));
+        let _ = app.update(Message::CloseEditor);
+    }
+
+    click(&mut app, "Copy status");
+    let report = app.sheet.as_ref().unwrap().text.text();
+    for line in [
+        "0 of 2 pieces of work done",
+        "- Dev: expected Tue 29 Dec, 5 days later than first agreed (Thu 24 Dec)",
+        "- Asha: Payment form. Blocked: Waits for Maya: Payment API",
+        "- Maya: Payment API. Not started. Due Mon 28 Dec",
+    ] {
+        assert!(report.contains(line), "{line}\n{report}");
+    }
+    let _ = app.update(Message::CloseSheet);
+
+    // Finishing what it waits for frees it.
+    let _ = app.update(Message::SetStatus(api.id, Status::Done));
+    assert!(!app.is_blocked(&find_work(&app, "Payment form")));
+
+    // The timeline leaves out what is done until asked.
+    click(&mut app, "Show 1 done");
+    let _ = app.update(Message::EditWork(api.id));
+    let _ = app.update(Message::Title(
+        "Payment API with refunds, partial payments and several currencies per order".into(),
+    ));
+    let _ = app.update(Message::Save);
+    if let Some(dir) = std::env::var_os("DAYTODO_SHOTS") {
+        let dir = std::path::PathBuf::from(dir);
+        snap(&app, &dir.join("timeline"), Size::new(1320.0, 1100.0));
+        snap(&app, &dir.join("timeline-small"), Size::new(1000.0, 1100.0));
+    }
+    click(&mut app, "Hide done");
+    assert!(!app.timeline_done);
+
+    let _ = app.update(Message::Deliver(feature, 0));
+    assert_eq!(app.features[0].delivered[0], Some(app.today));
+    assert_eq!(app.features[0].next(), Some((2, d("2026-12-31"))));
+    let _ = app.update(Message::Deliver(feature, 0));
+    assert_eq!(app.features[0].delivered[0], None);
+
+    // Archived features leave the list, but search still finds them.
+    click(&mut app, "Archive");
+    click(&mut app, "Show 1 archived");
+    let _ = app.update(Message::Show(Mode::Month));
+    let _ = app.update(Message::OpenSearch);
+    let _ = app.update(Message::Search("checkout".into()));
+    let _ = app.update(Message::OpenPicked);
+    assert_eq!((app.mode, app.feature), (Mode::Features, Some(feature)));
+    click(&mut app, "Restore");
+    assert!(!app.features[0].archived);
+}
+
+#[test]
+fn an_epic_adds_its_tickets_once() {
+    let (mut app, maya) = with_member("Maya");
+    let _ = app.update(Message::NewFeature);
+    let _ = app.update(Message::Title("Checkout".into()));
+    let _ = app.update(Message::Ticket("ab-9".into()));
+    let _ = app.update(Message::Save);
+    let feature = app.features[0].clone();
+    assert_eq!(feature.epic, "AB-9");
+    let child = |key: &str, member, assignee: &str, progress| jira::Child {
+        key: key.into(),
+        title: format!("Part {key}"),
+        progress,
+        member,
+        assignee: assignee.into(),
+        due: None,
+        finished: (progress == Status::Done).then(|| d("2026-12-01")),
+    };
+    let found = vec![
+        child("AB-1", Some(maya), "Maya Lee", Status::InProgress),
+        child("AB-2", Some(maya), "Maya Lee", Status::Done),
+        child("AB-3", None, "Ravi", Status::NotStarted),
+        child("AB-4", None, "", Status::NotStarted),
+    ];
+    let _ = app.update(Message::EpicFetched(feature.id, Ok(found.clone())));
+    assert_eq!(app.work.len(), 2);
+    let done = find_work(&app, "Part AB-2");
+    assert_eq!(done.finished, Some(d("2026-12-01")), "not this week");
+    assert_eq!(find_work(&app, "Part AB-1").begins, Some(app.today));
+    let words = &app.imported.as_ref().unwrap().1;
+    assert!(words.contains("AB-3 (Ravi), AB-4 (nobody)"), "{words}");
+
+    // Work that was already there keeps its changes.
+    let _ = app.update(Message::EditWork(done.id));
+    let _ = app.update(Message::Title("Renamed".into()));
+    let _ = app.update(Message::Save);
+    let _ = app.update(Message::EpicFetched(feature.id, Ok(found)));
+    assert_eq!(app.work.len(), 2);
+    assert_eq!(find_work(&app, "Renamed").feature, Some(feature.id));
+}
+
+/// Saves a picture of the current screen.
+fn snap(app: &App, path: &std::path::Path, size: Size) {
+    let settings = Settings {
+        default_font: style::FONT,
+        fonts: vec![style::REGULAR_FILE.into(), style::BOLD_FILE.into()],
+        ..Settings::default()
+    };
+    let mut ui: Simulator<'_, Message> = Simulator::with_size(settings, size, app.view());
+    let image = ui.snapshot(&style::theme(app.look)).unwrap();
+    assert!(image.matches_image(path).unwrap());
+}
+
+#[test]
 fn shots() {
     let Some(dir) = std::env::var_os("DAYTODO_SHOTS").map(std::path::PathBuf::from) else {
         return;
@@ -1658,16 +1971,7 @@ fn shots() {
         add(&mut app, &format!("Packing item {i}"), "2026-12-23", |_| ());
     }
 
-    let shot_at = |app: &App, name: &str, size: Size| {
-        let settings = Settings {
-            default_font: style::FONT,
-            fonts: vec![style::REGULAR_FILE.into(), style::BOLD_FILE.into()],
-            ..Settings::default()
-        };
-        let mut ui: Simulator<'_, Message> = Simulator::with_size(settings, size, app.view());
-        let image = ui.snapshot(&style::theme(app.look)).unwrap();
-        assert!(image.matches_image(dir.join(name)).unwrap());
-    };
+    let shot_at = |app: &App, name: &str, size: Size| snap(app, &dir.join(name), size);
     let shot = |app: &App, name: &str| shot_at(app, name, SIZE);
     shot(&app, "month");
     app.mode = Mode::Week;
@@ -1812,6 +2116,10 @@ fn shots() {
                 blocker: blocker.map(|b: &str| (b.into(), d("2026-12-17"))),
                 alarm: Alarm::default(),
                 finished: None,
+                feature: None,
+                ticket: String::new(),
+                begins: None,
+                waits: Vec::new(),
             })
             .unwrap();
     }

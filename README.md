@@ -88,6 +88,26 @@ backup over `daytodo.db`. Then log out and back in.
   their email or username in Jira, or else by their exact full name.
 - Edit a developer to add a link to their timesheet. Timesheet at the top of their page
   then opens it in your browser.
+- Features keeps a page per feature: its expected dev, stage and prod dates, what is
+  blocked, and each developer's work, due dates and merge requests, with links to its
+  design and document and Markdown notes. Work added there is the same work as on the
+  developer's Team page, and Edit work can move it to a feature.
+- When a feature's date moves, the page keeps showing the one first agreed. Mark
+  delivered records the day it got to a stage. Dates at risk lists work due after the
+  next stage, developers who are away before it, and dates in the wrong order. The
+  timeline shows everyone's work as bars against the three dates; click a bar to edit it.
+  Finished work is left out until you choose Show done.
+- Work can wait for other work or for a feature, and is blocked until that is done. A
+  feature counts as done once all its work is, or when it is on prod or archived.
+- Copy status on a feature writes its dates, blockers, open merge requests and what is
+  left, to change and copy. Archive takes a finished feature out of the list.
+- Give work a ticket such as AB-101 to follow it. Its status then comes from Jira, and
+  its title too if you leave that empty. Merge requests are those that name the ticket in
+  their title, description or branch in GitLab, and those on the ticket's page in Jira,
+  including its Development panel. Branches are only checked in the latest 100 merge
+  requests of each developer. Open ones show who still has to review or approve them.
+- Give a feature its epic in Jira to add the epic's tickets as work for whoever has them.
+  Get new tickets adds later ones. Tickets of people outside your team are listed instead.
 - Add leave on a developer's page: a day, a range of days, or a morning or afternoon,
   with an optional note. The Team page lists who is away today and in the next 14 days,
   and work due while its developer is away is marked. Team leave lists everyone's
@@ -115,7 +135,7 @@ backup over `daytodo.db`. Then log out and back in.
 - Completing a repeating task creates the next one, always after today.
 - Unfinished tasks from earlier days are listed under Overdue on today.
 
-Keys: `N` new task, `E` new event, `M` month, `W` week, `D` day, `P` team, `S` settings, `T` today,
+Keys: `N` new task, `E` new event, `M` month, `W` week, `D` day, `P` team, `F` features, `S` settings, `T` today,
 `/` search (then `↑` `↓` and `Enter`), `←` `→` previous and next, `Esc` close a dialog or Settings, or cancel a drag.
 
 ## Building it yourself
@@ -143,10 +163,10 @@ builds and publishes the files for all three systems.
 - `src/tray.rs`: the top bar icon (Linux)
 - `src/quick.rs`: dates and times typed in a title
 - `src/search.rs`: search
-- `src/report.rs`: the 1:1 agenda and weekly report
+- `src/report.rs`: the 1:1 agenda, weekly report and feature status
 - `src/link.rs`: reaching the open window from another launch
 - `src/app.rs`: state and updates
-- `src/view.rs`, `src/team.rs`, `src/settings.rs`, `src/style.rs`: interface
+- `src/view.rs`, `src/team.rs`, `src/features.rs`, `src/settings.rs`, `src/style.rs`: interface
 - `src/tests.rs`: headless interface tests; `DAYTODO_SHOTS=/some/dir cargo test shots`
   also saves a picture of each screen
 

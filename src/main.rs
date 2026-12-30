@@ -4,6 +4,7 @@
 mod app;
 mod autostart;
 mod db;
+mod features;
 mod gitlab;
 mod jira;
 mod link;
