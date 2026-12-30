@@ -1697,6 +1697,23 @@ fn a_feature_gathers_blockers_dates_and_merge_requests_per_developer() {
         let _ = app.update(Message::EditWork(work.id));
         snap(&app, &dir.join("feature-work"), Size::new(1000.0, 640.0));
         let _ = app.update(Message::CloseEditor);
+        for (title, status) in [("Second", Status::Done), ("Third", Status::Done)] {
+            app.db
+                .save_work(&Work {
+                    id: 0,
+                    title: title.into(),
+                    status,
+                    ..app.work[0].clone()
+                })
+                .unwrap();
+        }
+        let before = app.work.clone();
+        app.reload();
+        snap(&app, &dir.join("feature-tasks"), Size::new(1320.0, 1700.0));
+        for work in app.work.iter().filter(|w| !before.contains(w)) {
+            app.db.delete_work(work.id).unwrap();
+        }
+        app.reload();
     }
 
     // Editing the feature keeps its work, and so does deleting it.

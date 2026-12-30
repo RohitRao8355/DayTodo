@@ -780,9 +780,15 @@ impl App {
         let mut list = column![].spacing(12);
         for item in open.into_iter().chain(done) {
             list = list.push(
-                column![self.work_card(item)]
-                    .push(self.request_list(item, roomy))
-                    .spacing(2),
+                // Done work has no fill of its own to tell it from the next.
+                container(
+                    column![self.work_card(item)]
+                        .push(self.request_list(item, roomy))
+                        .spacing(2),
+                )
+                .padding(1)
+                .width(Fill)
+                .style(style::outlined(style::c().base, style::c().line, 6.0)),
             );
         }
         panel(
